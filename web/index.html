@@ -271,6 +271,7 @@ nav .badge.hidden{display:none}
   </div>
 </header>
 <div id="warp"></div>
+<div id="opsNotice" class="hint hidden" style="margin:12px 18px"></div>
 <main id="app"></main>
 <div id="toast"></div>
 
@@ -344,6 +345,10 @@ function paintStatus(s){
   $('#mon').innerHTML=`<span class="dot ${on?'on':''}"></span>${on?'监控 '+s.symbols+' 只':'监控未运行'}${s.last_error?' ⚠':''}`;$('#mon').title=s.last_error||'';
   const p=$('#pend');p.textContent='实盘待确认 '+s.pending;p.classList.toggle('hidden',!s.pending||ACCT=='live');
   const b=$('#nbadge');if(b){b.textContent=s.pending;b.classList.toggle('hidden',!s.pending)}
+  const faults=Object.values(s.operations||{}).filter(x=>x.ok===false).map(x=>x.message);
+  if(s.llm_enabled){const d=s.last_decision_at?new Date(s.last_decision_at*1000):new Date(0),now=new Date();
+    if(d.toDateString()!==now.toDateString()&&s.trading_day&&now.getHours()>=15)faults.push('今日尚无成功 AI 决策；上次成功：'+(s.last_decision_at?d.toLocaleString('zh-CN'):'尚无记录'))}
+  const notice=$('#opsNotice');notice.textContent=faults.join('；');notice.classList.toggle('hidden',!faults.length);
 }
 async function status(){try{const s=await api('/api/status',{background:true});window._st=s;paintStatus(s)}catch(e){}}
 
@@ -603,6 +608,7 @@ async function manualTrade(side){const a=$('#tacct').value;const sh=+$('#tsh').v
 function regimeCard(g){if(!g||g.error)return `<div class="card"><h3>大盘状态</h3><div class="mute">${esc(g&&g.error||'暂无')}</div></div>`;
   const col={强势:'var(--up)',震荡:'var(--accent)',弱势:'var(--down)',冰点:'var(--blue)'}[g.state];
   return `<div class="card"><h3>大盘状态（择时） <span class="mute r">${esc(g.as_of||'')}</span></h3>
+  ${g.stale||g.refreshing||g.display_error?`<div class="mute">${esc(g.display_error||(g.refreshing?'后台刷新中，先显示上次结果':'上次结果，仅供查看'))}${g.stale?' · 旧数据，不代表当前行情':''}</div>`:''}
   <div class="row"><span class="big" style="color:${col}">${g.state}</span><span>新开仓总仓位上限 <b class="num">${Math.round(g.position_cap*100)}%</b></span></div>
   <div class="kv"><div><small>涨 / 跌家数</small><span class="num"><span class="up">${g.up}</span> / <span class="down">${g.down}</span></span></div>
    <div><small>涨停 / 跌停</small><span class="num"><span class="up">${g.limit_up}</span> / <span class="down">${g.limit_down}</span></span></div>
@@ -640,9 +646,14 @@ async function pageScreen(first){
    <td>${prog(c)}</td><td><button class="sm" onclick="toCommittee('${c.symbol}',this)">${ACCT=='paper'?'加急审核':'送委员会'}</button> <button class="sm" onclick="quickWatch('${c.symbol}')">+自选</button></td></tr>`).join('')
    :`<tr><td colspan=9 class="empty">${ACCT=='paper'?'还没有选股结果，点"立即选股"':'实盘还没选过股。先在「持仓对账」录入资金，再点"立即选股"'}</td></tr>`}</table></div></div>`;
   // 大盘状态单独加载，接口慢也不挡住页面
-  api('/api/regime').catch(e=>({error:e.message})).then(g=>{const e=$('#reg');if(e&&page=='screen'&&epoch===viewEpoch)e.innerHTML=regimeCard(g)});
+  loadRegime(epoch);
   api('/api/emotion').catch(e=>({error:e.message})).then(g=>{const e=$('#emo');if(e&&page=='screen'&&epoch===viewEpoch)e.innerHTML=emotionCard(g)});
   if(s.running)pollScreen();
+}
+async function loadRegime(epoch=viewEpoch){
+  try{const g=await api('/api/regime');const e=$('#reg');if(!e||page!=='screen'||epoch!==viewEpoch)return;
+    e.innerHTML=regimeCard(g);if(g.refreshing)setTimeout(()=>{if(page==='screen'&&epoch===viewEpoch)loadRegime(epoch)},5000);
+  }catch(err){const e=$('#reg');if(e&&page==='screen'&&epoch===viewEpoch&&err.name!=='AbortError')e.innerHTML=regimeCard({error:'大盘行情获取失败，请稍后切回重试；与模型额度无关'})}
 }
 function screenBox(s,L){
   const mine=!s.running||s.account==ACCT, other=s.account=='live'?'实盘':'模拟盘';
@@ -870,7 +881,9 @@ async function pageSettings(){
     <div><div class="mute" style="font-size:12px;margin-bottom:6px">🤖 机器人（模拟盘、实盘共用）</div><div id="wxbot"><div class="mute">加载中…</div></div></div>
     <div><div class="mute" style="font-size:12px;margin-bottom:6px">📬 推送什么</div><div class="form">
     <label>推送总开关</label>${chk('notify','enabled')}
-    <label>通用消息</label><div class="row" style="flex-wrap:wrap;gap:6px 14px">${[['news_major','重大新闻(每天≤5条)'],['premarket','盘前简报'],['system','系统'],['alert','自选/观察池异动(很多)'],['ai_note','AI 巡检提醒']].map(([k,l])=>`<label style="display:inline-flex;gap:4px;align-items:center;color:var(--text)"><input type="checkbox" class="nkind" data-k="${k}" ${((c.notify.kinds||{})[k])?'checked':''}>${l}</label>`).join('')}</div>
+    <label>通用消息</label><div class="row" style="flex-wrap:wrap;gap:6px 14px">${[['news_major','重大新闻(每天≤5条)'],['premarket','盘前简报'],['system','系统'],['llm_error','模型余额/额度/认证故障'],['market_error','行情/代理故障'],['alert','自选/观察池异动(很多)'],['ai_note','AI 巡检提醒']].map(([k,l])=>`<label style="display:inline-flex;gap:4px;align-items:center;color:var(--text)"><input type="checkbox" class="nkind" data-k="${k}" ${((c.notify.kinds||{})[k])?'checked':''}>${l}</label>`).join('')}</div>
+    <label>机器人独立分类</label><div class="row" style="flex-wrap:wrap;gap:6px 14px">${[['trade','买入/卖出成交（实盘必推）'],['llm_error','模型没额度/调用故障'],['market_error','行情源/代理故障'],['system','系统流程故障']].map(([k,l])=>`<label style="display:inline-flex;gap:4px;align-items:center"><input type="checkbox" class="bkind" data-k="${k}" ${((c.wechat_bot.push_kinds||{})[k])!==false?'checked':''}>${l}</label>`).join('')}</div>
+    <span></span><small class="mute">先按上面的总开关/分类及账户筛选，再按机器人分类筛选。未勾选机器人时仍可走已配置的 PushPlus；模型故障相同原因每30分钟最多提醒一次，不通过大模型生成告警。</small>
     <label>推送${nm}的动向</label><div class="row"><input type="checkbox" id="acct_push_on" ${A.enabled!==false?'checked':''}><small class="mute">${ACCT=='live'?'实盘的成交和待确认订单不管怎么设都会推送':'没接实盘时，靠它看系统买了什么、卖了什么、委员会结论'}</small></div>
     <label>推送哪些</label><div class="row" style="flex-wrap:wrap;gap:6px 14px">${[['trade',ACCT=='live'?'买卖成交/订单/止损(必推)':'买卖成交/止损'],['committee_pass','委员会通过'],['alert_held','持仓股异动'],['news_held','持仓股新闻公告'],['watch','等回踩到价'],['daily','收盘总结'],['weekly','周五周报'],['committee_reject','委员会没通过']].map(([k,l])=>`<label style="display:inline-flex;gap:4px;align-items:center;color:var(--text)"><input type="checkbox" class="akind" data-k="${k}" ${K[k]!==false?'checked':''} ${ACCT=='live'&&k=='trade'?'disabled checked':''}>${l}</label>`).join('')}</div>
     <span></span><small class="mute">通用消息两个账户共用；「${nm}」那两行只改${nm}，切换右上角「模拟盘 / 实盘」可以设置另一个。${c.notify.pushplus_token?'微信会话过期或额度用完时用 PushPlus 兜底。':''}</small>
@@ -974,6 +987,7 @@ async function saveCfg(){const p={};document.querySelectorAll('[data-sec]').forE
   p.universe=p.universe||{};p.universe.boards=[...document.querySelectorAll('.board:checked')].map(x=>x.value);
   p.regime={caps:{}};document.querySelectorAll('.cap').forEach(i=>p.regime.caps[i.dataset.k]=+i.value);
   if(document.querySelector('.nkind')){p.notify=p.notify||{};p.notify.kinds={};document.querySelectorAll('.nkind').forEach(i=>p.notify.kinds[i.dataset.k]=i.checked)}
+  if(document.querySelector('.bkind')){p.wechat_bot=p.wechat_bot||{};p.wechat_bot.push_kinds={};document.querySelectorAll('.bkind').forEach(i=>p.wechat_bot.push_kinds[i.dataset.k]=i.checked)}
   if(document.querySelector('.akind')){p.notify=p.notify||{};const K={};document.querySelectorAll('.akind').forEach(i=>K[i.dataset.k]=i.checked);
     p.notify.accounts={[ACCT]:{enabled:$('#acct_push_on').checked,kinds:K}}}
   await post('/api/config',p);toast('已保存');status()}

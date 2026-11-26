@@ -9,6 +9,7 @@ import logging
 import re
 import time
 import urllib.request
+import urllib.parse
 from datetime import datetime, timedelta, timezone  # noqa: F401  (timedelta 供其他模块使用)
 
 log = logging.getLogger("market")
@@ -98,6 +99,7 @@ def lot_rule(sym):
 # 哪条路通了就先记住用它 10 分钟。
 EM_HOSTS = ("push2.eastmoney.com", "82.push2.eastmoney.com", "push2delay.eastmoney.com")
 _em_ok = {"host": None, "until": 0}
+_em_proxy_until = {}
 _HDR = {"User-Agent": "Mozilla/5.0 (Macintosh) ai-stock/1.0", "Referer": "https://gu.qq.com/"}
 
 
@@ -124,21 +126,37 @@ def _proxy_mode():
 
 
 def _http_get(url, timeout=8, encoding="utf-8"):
-    pre = "https://" + EM_HOSTS[0] + "/"
-    if not url.startswith(pre):
-        if ".eastmoney.com/" in url and _proxy_mode() == "always":
-            try:
-                return _via_proxy(url, timeout, encoding)
-            except Exception:
-                pass                                # 代理不行就直连，别因为代理把本来能用的接口弄坏
+    host = urllib.parse.urlsplit(url).hostname or ""
+    eastmoney = host == "eastmoney.com" or host.endswith(".eastmoney.com")
+    if not eastmoney:
         return _open(url, timeout, encoding)
     pm = _proxy_mode()
-    routes = list(EM_HOSTS) + (["proxy"] if pm else [])
+    pre = "https://" + EM_HOSTS[0] + "/"
+    if not url.startswith(pre):
+        # K线/情绪池等接口也支持 fallback；记住成功代理，避免每次先等直连超时。
+        prefer_proxy = pm and (pm == "always" or _em_proxy_until.get(host, 0) > time.time())
+        routes = ["proxy", "direct"] if prefer_proxy else ["direct"] + (["proxy"] if pm else [])
+        err = None
+        for route in routes:
+            try:
+                text = _via_proxy(url, timeout, encoding) if route == "proxy" else _open(url, timeout, encoding)
+                if route == "proxy":
+                    _em_proxy_until[host] = time.time() + 600
+                return text
+            except Exception as exc:
+                err = exc
+        raise err
+    hosts = list(EM_HOSTS)
+    preferred = _em_ok["host"] if _em_ok["until"] > time.time() else None
+    if preferred in hosts:
+        hosts.remove(preferred)
+        hosts.insert(0, preferred)
+    # 第一个直连失败就马上试代理，不再等三个直连主机全部超时。
+    routes = [hosts[0]] + (["proxy"] if pm else []) + hosts[1:]
     if pm == "always":
-        routes = ["proxy"] + list(EM_HOSTS)
-    elif _em_ok["host"] in routes and _em_ok["until"] > time.time():
-        routes.remove(_em_ok["host"])
-        routes.insert(0, _em_ok["host"])
+        routes = ["proxy"] + hosts
+    elif pm and preferred == "proxy":
+        routes = ["proxy"] + hosts
     err = None
     for h in routes:
         try:

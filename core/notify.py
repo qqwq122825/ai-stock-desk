@@ -26,7 +26,8 @@ def _post(url, data, as_json=True, timeout=8):
 KIND_NAMES = {"trade": "成交/订单", "committee_pass": "委员会通过", "committee_reject": "委员会没通过",
               "watch": "等回踩", "daily": "收盘总结", "weekly": "周报", "alert_held": "持仓股异动", "news_held": "持仓股新闻公告",
               "premarket": "盘前简报", "news_major": "重大新闻", "alert": "其他异动",
-              "ai_note": "AI 巡检提醒", "system": "系统"}
+              "ai_note": "AI 巡检提醒", "system": "系统",
+              "llm_error": "模型余额/调用故障", "market_error": "行情/代理故障"}
 
 
 ACCOUNT_KINDS = ("trade", "committee_pass", "committee_reject", "watch", "daily", "weekly", "alert_held", "news_held")
@@ -66,7 +67,9 @@ def send(title, content, kind=None, account=None):
     if cfg.get("enabled"):
         try:
             from . import wechat_bot
-            via_bot, info = wechat_bot.push(title, content)
+            bot_kinds = (load_config().get("wechat_bot") or {}).get("push_kinds") or {}
+            bot_wanted = bot_kinds.get(kind, True) or (kind == "trade" and account == "live")
+            via_bot, info = wechat_bot.push(title, content) if bot_wanted else (False, "该分类未勾选机器人推送")
             if info != "未绑定":
                 channels.append("clawbot:%s" % info)
             ok = ok or via_bot

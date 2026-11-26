@@ -202,6 +202,12 @@ def finalize(run_id, final):
     risk = db.one("SELECT content FROM committee_opinions WHERE run_id=? AND role='risk' ORDER BY id DESC LIMIT 1",
                   (run_id,))
     risk = db.jloads(risk["content"], {}) if risk else {}
+    if final.get("error") or risk.get("error"):
+        # 接口故障不是投研否决，也绝不能以缺失的风控报告通过交易。
+        message = "模型调用失败，未形成有效委员会结论；请检查 API 额度/认证及运行故障"
+        db.run("UPDATE committee_runs SET status='error',error=?,finished_at=? WHERE id=?",
+               (message, time.time(), run_id))
+        return {"run_id": run_id, "status": "error", "decision": "pass", "summary": message, "error": True}
     decision = (final.get("decision") or "pass").lower()
     conf = _f(final.get("confidence")) or 0
     notes = []
@@ -266,9 +272,16 @@ def _ask(role, payload, roles, cfg):
     last = None
     for _ in range(2):
         try:
-            return llm.parse_json(llm.chat(msgs, cfg))
+            answer = llm.parse_json(llm.chat(msgs, cfg))
+            from . import operations
+            operations.success("committee")
+            return answer
         except Exception as e:
             last = e
+            from . import operations
+            operations.failure("committee", e)
+            if getattr(e, "code", None) in (401, 402, 403):
+                break
             time.sleep(2)
     return {"stance": "中性", "score": 0, "confidence": 0, "summary": "调用失败: %s" % last, "points": [], "error": True}
 

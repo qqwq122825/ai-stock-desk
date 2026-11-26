@@ -123,6 +123,9 @@ def _close_one(account, progress=None):
             c = futs[fu]
             try:
                 _, r = fu.result()
+                if r.get("status") == "error":
+                    summary["errors"].append("%s: %s" % (c["symbol"], r.get("summary", "委员会调用失败")))
+                    continue
                 item = {"symbol": c["symbol"], "name": c["name"], "rank": c["rank"], "run_id": r["run_id"],
                         "decision": r.get("decision"), "summary": r.get("summary", "")[:120]}
                 summary["reviewed"].append(item)

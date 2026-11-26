@@ -49,11 +49,16 @@ def fmt_rows(rows):
 # ---------------- API ----------------
 @route("GET", "/api/status")
 def api_status(q, body):
+    from core import operations
     st = dict(MONITOR.status) if MONITOR else {"monitor": "未运行"}
     st.update(now=market.now().strftime("%Y-%m-%d %H:%M:%S"), session=market.session_label(),
               llm_enabled=llm.enabled(), wakeup_enabled=bool(config.load_config()["ai"].get("wakeup_command")),
               ai_accounts=config.load_config()["ai"]["accounts"],
               pending=db.one("SELECT COUNT(*) n FROM orders WHERE status='pending_confirm'")["n"])
+    st["operations"] = operations.status()
+    st["trading_day"] = market.is_trading_day(market.now())
+    last = db.one("SELECT MAX(ts) ts FROM decisions")
+    st["last_decision_at"] = last["ts"] if last else None
     return st
 
 
@@ -443,14 +448,8 @@ def api_screen_get(q, body):
 
 @route("GET", "/api/regime")
 def api_regime(q, body):
-    from core import screener
-    try:
-        return screener.market_regime()
-    except Exception as e:
-        lc = screener.latest_candidates(1)
-        if lc and lc.get("regime"):
-            return dict(lc["regime"], as_of="%s（实时获取失败，显示上次选股时的状态）" % lc["ts"])
-        return {"error": "大盘状态获取失败：%s" % e}
+    from core import dashboard
+    return dashboard.regime()
 
 
 @route("GET", "/api/emotion")

@@ -73,9 +73,16 @@ def decide(trigger="manual", focus=None):
                 "触发原因：%s\n%s\n\n当前上下文 JSON：\n%s\n\n请只输出一个决策 JSON 对象。"
                 % (trigger, ("重点关注：%s" % focus) if focus else "",
                    json.dumps(ctx, ensure_ascii=False, default=str)))
-        text = chat([{"role": "system", "content": _prompt()}, {"role": "user", "content": user}], cfg)
-        dec = parse_json(text)
-        return agent.apply_decision(dec, agent="llm:" + cfg["llm_model"], trigger=trigger)
+        from . import operations
+        try:
+            text = chat([{"role": "system", "content": _prompt()}, {"role": "user", "content": user}], cfg)
+            dec = parse_json(text)
+            result = agent.apply_decision(dec, agent="llm:" + cfg["llm_model"], trigger=trigger)
+        except Exception as exc:
+            operations.failure("decision", exc)
+            raise
+        operations.success("decision")
+        return result
 
 
 def decide_async(trigger, focus=None, force=False):
@@ -95,5 +102,7 @@ def decide_async(trigger, focus=None, force=False):
             log.info("大模型决策完成 #%s", res.get("decision_id"))
         except Exception as e:
             log.error("大模型决策失败: %s", e)
+            from . import operations
+            operations.failure("decision", e)
     threading.Thread(target=_run, daemon=True).start()
     return True

@@ -160,9 +160,13 @@ class Monitor(threading.Thread):
                 self.daily_close(now, cfg)
                 self.check_restart(now)
                 self.status["last_error"] = None
+                from . import operations
+                operations.success("monitor")
             except Exception as e:
                 log.exception("监控循环出错")
                 self.status["last_error"] = "%s %s" % (time.strftime("%H:%M:%S"), e)
+                from . import operations
+                operations.failure("monitor", e)
             self.status["loops"] += 1
             self.status["last_loop"] = time.time()
             self.stop_flag.wait(mcfg["poll_interval_sec"] if is_open else 15)
@@ -194,7 +198,9 @@ class Monitor(threading.Thread):
             try:
                 self.status["daily"] = "运行中"
                 r = daily.run_daily_close()   # 按 ai.accounts 分别跑
-                errs = [x.get("error") for x in ([r] + list((r.get("accounts") or {}).values())) if x.get("error")]
+                results = [r] + list((r.get("accounts") or {}).values())
+                errs = [str(x["error"]) for x in results if x.get("error")]
+                errs += [str(e) for x in results for e in x.get("errors", [])]
                 self.status["daily"] = ("失败：%s" % errs[0]) if errs else \
                     "完成：通过%d/送审%d" % (len(r.get("approved", [])), len(r.get("reviewed", [])))
             except Exception as e:

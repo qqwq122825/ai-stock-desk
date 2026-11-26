@@ -38,6 +38,8 @@ DEFAULTS = {
             "premarket": True,          # 盘前外盘简报
             "news_major": True,         # 重大新闻：新浪 7×24「焦点」里的政策/市场级大事（降准降息、证监会、美联储、暴跌…）
             "system": True,             # 系统重启、流程失败
+            "llm_error": True,          # 模型余额/额度、认证、调用故障（与普通巡检提醒分开）
+            "market_error": True,       # 行情接口/代理故障
             "alert": False,             # 自选/观察池的盘中异动、策略信号（很多，默认不推；持仓股的异动在分账户里）
             "ai_note": False,           # AI 巡检没交易时的提醒
         },
@@ -140,7 +142,8 @@ DEFAULTS = {
     # 每日维护（收盘流程后）：备份 data；清理默认关闭（0 = 永久保留），要清理在这里改天数
     "housekeeping": {"backup_keep": 7, "tick_keep_days": 0, "committee_keep_days": 0},
     # 微信 ClawBot（微信 → 设置 → 插件 → ClawBot）：绑定后提醒优先发到微信对话框，也能在微信里问问题、确认订单
-    "wechat_bot": {"enabled": True, "max_push": 9, "also_pushplus": False},
+    "wechat_bot": {"enabled": True, "max_push": 9, "also_pushplus": False,
+                   "push_kinds": {"trade": True, "llm_error": True, "market_error": True, "system": True}},
     # 打法：swing=波段（看趋势/基本面，拿几天到几周）；momentum=情绪短线（跟热门题材，卖得比别人快）
     # 两种并存，各账户各用各的，跑一段时间后对比
     # 行情代理（服务器 IP 被行情源封控时用）：只有东方财富的公开行情走代理，大模型/微信/推送不走
