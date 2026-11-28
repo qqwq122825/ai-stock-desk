@@ -2,7 +2,9 @@
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
+import ssl
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -83,6 +85,113 @@ class TestMySQLSettings(unittest.TestCase):
         self.save()
         with self.assertRaisesRegex(ValueError, "exactly one"):
             db.mysql_settings()
+
+    def test_tls_server_name_requires_a_trusted_ca(self):
+        self.config["ssl_server_name"] = "fixture.mysql"
+        self.save()
+        with self.assertRaisesRegex(ValueError, "requires ssl_ca"):
+            db.mysql_settings()
+
+    def test_tls_server_name_rejects_invalid_names_without_echoing_values(self):
+        for value in (None, "", "mysql://fixture-password@host", "name:3306", "a..b", "a ",
+                      "*abc", "a" * 64, "a." * 128):
+            with self.subTest(value=value):
+                self.config.update(ssl_ca="fixture-ca.pem", ssl_server_name=value)
+                self.save()
+                with self.assertRaisesRegex(ValueError, "Invalid MySQL ssl_server_name") as error:
+                    db.mysql_settings()
+                self.assertNotIn("fixture-password", str(error.exception))
+
+    def test_tls_server_name_keeps_verified_context_and_transport_host(self):
+        identity = "MySQL_Server_5.7.44_Auto_Generated_Server_Certificate"
+        context = ssl.create_default_context()
+        self.config.update(ssl_ca="fixture-ca.pem", ssl_server_name=identity)
+        self.save()
+        with patch.object(mysql_storage.ssl, "create_default_context", return_value=context) as create:
+            options = db.mysql_settings()
+        create.assert_called_once_with(cafile=str(self.filename.parent / "fixture-ca.pem"))
+        self.assertEqual(options["host"], "127.0.0.1")
+        self.assertEqual(options["ssl_server_name"], identity)
+        self.assertIs(options["ssl"], context)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+
+
+class TestMySQLTLSConnection(unittest.TestCase):
+    def setUp(self):
+        self.raw = MagicMock()
+        self.transport = MagicMock()
+        self.context = ssl.create_default_context()
+        self.options = {"host": "192.0.2.1", "port": 3306, "connect_timeout": 3,
+                        "user": "fixture_user", "password": "fixture-password",
+                        "ssl": self.context, "ssl_server_name": "fixture.mysql"}
+        self.driver = SimpleNamespace(Connection=Mock(return_value=self.raw), connect=Mock(),
+                                      cursors=SimpleNamespace(DictCursor=object()))
+        for target in (patch.object(mysql_storage, "settings", side_effect=lambda: self.options.copy()),
+                       patch.dict(sys.modules, {"pymysql": self.driver})):
+            target.start()
+            self.addCleanup(target.stop)
+        dial_patch = patch.object(mysql_storage.socket, "create_connection", return_value=self.transport)
+        self.dial = dial_patch.start()
+        self.addCleanup(dial_patch.stop)
+
+    def test_transport_address_and_verified_identity_are_separate(self):
+        connection = mysql_storage.connect()
+        self.assertIs(connection.raw_connection, self.raw)
+        self.dial.assert_called_once_with(("192.0.2.1", 3306), 3)
+        expected = self.options.copy()
+        expected.pop("ssl_server_name")
+        expected["host"] = "fixture.mysql"
+        self.driver.Connection.assert_called_once_with(cursorclass=self.driver.cursors.DictCursor,
+                                                       defer_connect=True, **expected)
+        self.raw.connect.assert_called_once_with(sock=self.transport)
+        self.driver.connect.assert_not_called()
+        self.transport.setsockopt.assert_any_call(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.transport.setsockopt.assert_any_call(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        self.assertEqual(self.context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(self.context.check_hostname)
+        self.transport.close.assert_not_called()
+        self.raw.close.assert_not_called()
+
+    def test_wrong_certificate_name_fails_and_closes_both_resources(self):
+        self.raw.connect.side_effect = ssl.SSLCertVerificationError("fixture-password certificate mismatch")
+        with self.assertRaisesRegex(RuntimeError, "SSLCertVerificationError") as error:
+            mysql_storage.connect()
+        self.assertNotIn("fixture-password", str(error.exception))
+        self.assertTrue(error.exception.__suppress_context__)
+        self.transport.close.assert_called_once_with()
+        self.raw.close.assert_called_once_with()
+
+    def test_transport_failure_closes_the_deferred_connection(self):
+        self.dial.side_effect = OSError("fixture-password unreachable")
+        with self.assertRaisesRegex(RuntimeError, "OSError") as error:
+            mysql_storage.connect()
+        self.assertNotIn("fixture-password", str(error.exception))
+        self.raw.close.assert_called_once_with()
+        self.raw.connect.assert_not_called()
+
+    def test_constructor_failure_does_not_open_a_transport(self):
+        self.driver.Connection.side_effect = ValueError("fixture-password invalid context")
+        with self.assertRaisesRegex(RuntimeError, "ValueError") as error:
+            mysql_storage.connect()
+        self.assertNotIn("fixture-password", str(error.exception))
+        self.dial.assert_not_called()
+
+    def test_cleanup_errors_do_not_mask_the_connection_error(self):
+        self.raw.connect.side_effect = ssl.SSLCertVerificationError("certificate mismatch")
+        self.transport.close.side_effect = OSError("fixture-password close failed")
+        self.raw.close.side_effect = OSError("fixture-password close failed")
+        with self.assertRaisesRegex(RuntimeError, "SSLCertVerificationError") as error:
+            mysql_storage.connect()
+        self.assertNotIn("fixture-password", str(error.exception))
+        self.transport.close.assert_called_once_with()
+        self.raw.close.assert_called_once_with()
+
+    def test_session_setup_failure_closes_the_established_connection(self):
+        self.raw.cursor.return_value.__enter__.return_value.execute.side_effect = RuntimeError("fixture session failed")
+        with self.assertRaisesRegex(RuntimeError, "fixture session failed"):
+            mysql_storage.connect()
+        self.raw.close.assert_called_once_with()
 
 
 class TestMySQLSQL(unittest.TestCase):

@@ -3,5 +3,7 @@
   "port": 3306,
   "database": "ai_stock_desk_dev",
   "user": "stock_dev",
-  "password_file": "/www/ai-stock-desk-dev-data/mysql-password"
+  "password_file": "/www/ai-stock-desk-dev-data/mysql-password",
+  "ssl_ca": "/www/ai-stock-desk-dev-data/mysql-ca.pem",
+  "ssl_server_name": "MySQL_Server_5.7.44_Auto_Generated_Server_Certificate"
 }

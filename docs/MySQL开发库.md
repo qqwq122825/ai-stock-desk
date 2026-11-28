@@ -25,6 +25,10 @@ export AI_STOCK_DB_CONFIG=/www/ai-stock-desk-dev-data/mysql.json
 
 本机开发可通过已有 SSH 连接把本机 `13307` 转发到服务器 `127.0.0.1:3306`，本机连接文件使用 `host=127.0.0.1`、`port=13307` 和同一库名。SSH 用户、端口和认证方式使用已核实的服务器连接信息。直接跨网络连接 MySQL 时应配置并验证服务端 TLS 证书。
 
+示例中的 `ssl_ca` 和 `ssl_server_name` 是可选 TLS 字段：`ssl_ca` 指向从服务器可信取得的公开 CA 证书；`ssl_server_name` 指定证书上的预期名称，必须搭配 `ssl_ca`。例如通过 IP 或 SSH 回环转发连接时，`host` 仍填写实际连接地址，`ssl_server_name` 可填写经核实的 MySQL 证书 CN。证书名称随实例而异，需核对后替换。客户端只需公开 CA 证书，不复制服务器私钥。
+
+设置这两项后，客户端强制 TLS，验证证书链和名称，不改变系统 DNS，也不接受名称不匹配的证书。PyMySQL 1.2.4 的公开 socket 入口负责连接地址与证书名称的分离。未配置 TLS 时可同时省略示例的这两项；直接公网连接应保留证书验证。无 SAN 的旧证书是否可用还受客户端 Python/OpenSSL 的证书规则影响，必须在实际客户端验证。
+
 ## 导入服务器已有业务数据
 
 首次导入前选择一个空的专用开发库。显式指定 SQLite 源文件，程序以只读方式取得一致性快照，然后在 MySQL 事务中导入业务表和原始主键。目标已有业务记录时导入会拒绝执行。
@@ -101,7 +105,7 @@ python3 -m unittest discover tests -v
   --config-d /private/fixture-d.json --reset-fixtures
 ```
 
-本次云端验收在 MySQL 8.0.46、Python 3.12 上完成，执行进程及其子进程受到仅允许回环地址的系统调用限制。完整 SQLite 测试 159 项通过（31.826 秒），相同测试在真实 MySQL fixture 上 159 项通过（47.044 秒）；两套均为失败 0、错误 0、跳过 0。实际命令如下，临时绝对路径只对应本次验收实例。
+本次云端验收在 MySQL 8.0.46、Python 3.12 上完成，执行进程及其子进程受到仅允许回环地址的系统调用限制。共享库提交 `4ab148e` 的完整 SQLite 测试 159 项通过（31.826 秒），相同测试在真实 MySQL fixture 上 159 项通过（47.044 秒）；两套均为失败 0、错误 0、跳过 0。追加 TLS 名称配置后，完整离线测试为 168 项通过（29.665 秒），失败、错误、跳过仍均为 0。实际命令如下，临时绝对路径只对应本次验收实例。
 
 ```sh
 env -u AI_STOCK_DB_BACKEND -u AI_STOCK_DB_CONFIG PYTHONDONTWRITEBYTECODE=1 \
@@ -113,6 +117,6 @@ env -u AI_STOCK_DB_BACKEND -u AI_STOCK_DB_CONFIG PYTHONDONTWRITEBYTECODE=1 \
   --config /tmp/ai-stock-native-mysql/instance/fixture-a.json
 ```
 
-迁移、备份恢复和并发专项检查另有 23 项通过，正常 Web 入口与只读 CLI 检查 19 项通过，包括外部客户端提交后 Web/CLI 立即可见。Web 临时进程已结束，端口已释放，完整 MySQL 测试的 fixture 业务行已清理。临时 MySQL 服务已正常关闭，`53531` 端口重绑与监听验证通过。本次没有在 MySQL 5.7 或 9.4 上实跑；MySQL 5.7 的自增计数器沿用该版本的原生重启行为。
+迁移、备份恢复和并发专项检查另有 23 项通过，正常 Web 入口与只读 CLI 检查 19 项通过，包括外部客户端提交后 Web/CLI 立即可见。TLS 追加验收在相同临时 MySQL 上验证了严格证书校验连接、IP 与证书名分离、错误名称拒绝、错误 CA 拒绝和缺少 CA 拒绝，共 5 项通过。Web 临时进程已结束，端口已释放，完整 MySQL 测试的 fixture 业务行已清理。临时 MySQL 服务已正常关闭，`53531` 端口重绑与监听验证通过。本次没有在 MySQL 5.7 或 9.4 上实跑；MySQL 5.7 的自增计数器沿用该版本的原生重启行为。
 
 回滚代码时使用所属提交的 `git revert`。应用仍支持原 SQLite 配置，切换连接前应核实目标数据版本和服务启动环境。

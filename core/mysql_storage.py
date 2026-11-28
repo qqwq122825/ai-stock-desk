@@ -2,9 +2,12 @@
 import hashlib
 import json
 import os
+import re
+import socket
 import sqlite3
 import ssl
 import stat
+from contextlib import suppress
 
 
 WRITE_LOCK_TABLE = "app_write_lock"
@@ -34,7 +37,8 @@ def settings():
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError("Cannot read the private MySQL JSON configuration") from error
     allowed = {"host", "port", "database", "user", "password", "password_file",
-               "connect_timeout", "read_timeout", "write_timeout", "ssl_ca", "ssl_cert", "ssl_key"}
+               "connect_timeout", "read_timeout", "write_timeout", "ssl_ca", "ssl_cert", "ssl_key",
+               "ssl_server_name"}
     if not isinstance(config, dict) or set(config) - allowed:
         raise ValueError("Invalid MySQL configuration fields")
     for name in ("host", "database", "user"):
@@ -72,6 +76,15 @@ def settings():
         if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 300:
             raise ValueError("Invalid MySQL " + name)
         options[name] = value
+    if "ssl_server_name" in config:
+        name = config["ssl_server_name"]
+        if not config.get("ssl_ca"):
+            raise ValueError("MySQL ssl_server_name requires ssl_ca")
+        if (not isinstance(name, str) or not 1 <= len(name) <= 253
+                or any(not re.fullmatch(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?", label)
+                       for label in name.split("."))):
+            raise ValueError("Invalid MySQL ssl_server_name")
+        options["ssl_server_name"] = name
     if config.get("ssl_cert") or config.get("ssl_key"):
         if not config.get("ssl_ca") or not config.get("ssl_cert") or not config.get("ssl_key"):
             raise ValueError("MySQL client TLS requires ssl_ca, ssl_cert and ssl_key")
@@ -284,7 +297,33 @@ def connect():
         import pymysql
     except ImportError as error:
         raise RuntimeError("MySQL backend requires PyMySQL; install requirements.txt") from error
-    raw = pymysql.connect(cursorclass=pymysql.cursors.DictCursor, **options)
+    server_name = options.pop("ssl_server_name", None)
+    if server_name is None:
+        raw = pymysql.connect(cursorclass=pymysql.cursors.DictCursor, **options)
+    else:
+        # PyMySQL uses Connection.host for TLS identity. Its public socket input
+        # lets TCP keep the configured destination without changing DNS or TLS.
+        destination = options["host"]
+        options["host"] = server_name
+        raw = None
+        transport = None
+        try:
+            raw = pymysql.Connection(cursorclass=pymysql.cursors.DictCursor,
+                                     defer_connect=True, **options)
+            transport = socket.create_connection((destination, options["port"]), options["connect_timeout"])
+            transport.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            transport.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            raw.connect(sock=transport)
+        except BaseException as error:
+            if transport is not None:
+                with suppress(Exception):
+                    transport.close()
+            if raw is not None:
+                with suppress(Exception):
+                    raw.close()
+            if isinstance(error, Exception):
+                raise RuntimeError("Cannot establish the MySQL TLS connection (" + type(error).__name__ + ")") from None
+            raise
     try:
         # SQLite string literals use doubled quotes and retain literal backslashes.
         with raw.cursor() as cursor:
