@@ -280,13 +280,30 @@ const $=s=>document.querySelector(s);
 const TOKEN=(()=>{const u=new URLSearchParams(location.search).get('token');try{if(u)localStorage.setItem('tk',u);return u||localStorage.getItem('tk')||''}catch(e){return u||''}})();
 async function api(path,opt={}){
   const epoch=viewEpoch,scoped=(opt.method||'GET')==='GET'&&!opt.background;
-  const signal=scoped?viewAbort.signal:undefined;
-  const r=await fetch(path,{signal,method:opt.method||'GET',headers:{'Content-Type':'application/json','X-Token':TOKEN},body:opt.body?JSON.stringify(opt.body):undefined});
-  const j=await r.json().catch(()=>({error:'响应解析失败'}));
-  if(scoped&&epoch!==viewEpoch)throw new DOMException('页面已切换','AbortError');
-  if(r.status==401&&j.login){location.href='/login';throw new Error('需要登录')}
-  if(!r.ok){toast('❌ '+(j.error||r.status));throw new Error(j.error)}
-  return j;
+  const viewSignal=scoped?viewAbort.signal:undefined;
+  const request=async signal=>{
+    const r=await fetch(path,{signal,method:opt.method||'GET',headers:{'Content-Type':'application/json','X-Token':TOKEN},body:opt.body?JSON.stringify(opt.body):undefined});
+    const j=await r.json().catch(()=>({error:'响应解析失败'}));
+    if(scoped&&epoch!==viewEpoch)throw new DOMException('页面已切换','AbortError');
+    if(r.status==401&&j.login){location.href='/login';throw new Error('需要登录')}
+    if(!r.ok){toast('❌ '+(j.error||r.status));throw new Error(j.error||String(r.status))}
+    return j;
+  };
+  if(!opt.timeoutMs&&!opt.signal)return request(viewSignal);
+  // Only opted-in reads get a deadline; route cancellation and writes retain their existing semantics.
+  const controller=new AbortController(),signals=[viewSignal,opt.signal].filter(Boolean);
+  let timeout,abort;
+  const cancelled=new Promise((_,reject)=>{
+    abort=()=>{controller.abort();reject(new DOMException('请求已取消','AbortError'))};
+    signals.forEach(signal=>signal.addEventListener('abort',abort,{once:true}));
+    if(signals.some(signal=>signal.aborted))abort();
+    if(opt.timeoutMs)timeout=setTimeout(()=>{
+      const error=new Error('行情统计请求超时，请稍后重试');error.name='TimeoutError';
+      reject(error);controller.abort();
+    },opt.timeoutMs);
+  });
+  try{return await Promise.race([cancelled,request(controller.signal)])}
+  finally{clearTimeout(timeout);signals.forEach(signal=>signal.removeEventListener('abort',abort))}
 }
 const post=(p,b)=>api(p,{method:'POST',body:b||{}});
 async function logout(){await fetch('/api/logout',{method:'POST'});location.href='/login'}
@@ -409,9 +426,9 @@ async function pageCockpit(first){
   $('#ckpos').innerHTML=posCards(s,pl.active.filter(p=>p.account=='paper'),'paper');
 }
 
-// 模拟盘：持仓战绩
+// 模拟盘：持仓战绩。慢统计独立于15秒持仓刷新，一次进入只自动请求一次。
+let bookReview={epoch:-1};
 async function pageBook(){
-  const epoch=viewEpoch;
   const [ov,pl,ts]=await Promise.all([api('/api/overview'),api('/api/plans').catch(()=>({active:[],closed:[]})),api('/api/trades?account=paper')]);
   const s=ov.accounts.paper,closed=(pl.closed||[]).filter(c=>c.account=='paper');
   const rp=c=>(c.outcome||{}).realized_pnl||0,wins=closed.filter(c=>rp(c)>0).length,tot=closed.reduce((a,c)=>a+rp(c),0);
@@ -425,7 +442,17 @@ async function pageBook(){
     <div class="card"><h3>🧾 成交流水</h3>${tradeTable(ts)}</div></div>
    <div class="grid g2" style="margin-top:14px"><div class="card"><h3>🩺 能不能上实盘 <span class="mute r">模拟盘体检</span></h3><div id="rvCheck" class="mute">计算中…</div></div>
     <div class="card"><h3>🔍 委员会事后对账 <span class="mute r">近 30 天，被否的票后来怎么样了</span></h3><div id="rvOut" class="mute">计算中…</div></div></div>`;
-  api('/api/review?account=paper').then(r=>{if(page!='book'||epoch!==viewEpoch)return;const k=r.check,o=r.outcomes,st=o.stats;
+  loadBookReview();
+}
+function renderBookReview(){
+  if(page!=='book'||bookReview.epoch!==viewEpoch)return;
+  const check=$('#rvCheck'),out=$('#rvOut');if(!check||!out)return;
+  const state=bookReview;
+  const status=state.loading?'正在获取历史行情，最多等待60秒…':state.error?'计算失败：'+state.error:'';
+  const footer=`<div class="mute" style="margin-top:8px">${esc(status)}${state.data?'<small> · '+(state.loading||state.error?'保留上次结果':'已加载，持仓刷新不会重复计算')+'</small>':''}
+    <button class="sm" onclick="loadBookReview(true)" ${state.loading?'disabled':''}>${state.loading?'加载中…':state.error?'重试统计':'更新统计'}</button></div>`;
+  if(!state.data){check.innerHTML=footer;out.innerHTML=footer;return}
+  const r=state.data,k=r.check,o=r.outcomes,st=o.stats;
     $('#rvCheck').innerHTML=`<div style="margin-bottom:8px"><b class="${k.ready?'up':''}">${esc(k.advice)}</b></div>${k.checks.map(c=>`<div class="row"><span>${c.ok?'✅':'⬜'} ${esc(c.name)}</span><span class="r num">${esc(c.value)}</span></div>`).join('')}
       ${k.closed?`<div class="mute" style="margin-top:6px">胜率 ${k.win_rate}% · 平均每笔 ${sg(k.avg_pnl)}</div>`:''}`;
     const P=x=>x==null?'--':`<span class="${pc(x)}">${sg(x)}%</span>`;
@@ -434,7 +461,30 @@ async function pageBook(){
       ${row('approved','✅ 通过')}${row('wait','⏳ 等回踩')}${row('rejected','❌ 没通过')}${row('unreviewed','· 前10没送审')}</table>
       ${o.missed.length?`<div class="mute" style="margin-top:6px">错过的：${o.missed.map(r=>esc(r.name)+'('+r.date+' 最高'+sg(r.max_up5)+'%)').join('、')}</div>`:''}
       ${o.dodged.length?`<div class="mute">躲过的：${o.dodged.map(r=>esc(r.name)+'('+r.date+')').join('、')}</div>`:''}
-      <div class="mute" style="margin-top:6px"><small>每周五收盘后会把这份对账推送到微信。</small></div>`}).catch(e=>{const el=$('#rvOut');if(el&&epoch===viewEpoch&&e.name!=='AbortError')el.textContent='计算失败：'+e.message});
+      <div class="mute" style="margin-top:6px"><small>每周五收盘后会把这份对账推送到微信。</small></div>`;
+  check.innerHTML+=footer;out.innerHTML+=footer;
+}
+async function loadBookReview(force=false){
+  if(page!=='book')return;
+  if(bookReview.epoch!==viewEpoch)bookReview={epoch:viewEpoch,started:false,loading:false,data:null,error:'',requestId:0,updatedAt:null};
+  const state=bookReview;
+  if(state.loading||state.started&&!force){renderBookReview();return}
+  state.started=true;state.loading=true;state.error='';const id=++state.requestId;
+  renderBookReview();
+  try{
+    const r=await api('/api/review?account=paper',{timeoutMs:60000});
+    if(bookReview!==state||state.epoch!==viewEpoch||page!=='book'||id!==state.requestId)return;
+    const object=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
+    const rows=x=>Array.isArray(x)&&x.every(object);
+    if(!object(r)||!object(r.check)||!rows(r.check.checks)||!object(r.outcomes)||!object(r.outcomes.stats)||
+       !['approved','wait','rejected','unreviewed'].every(k=>object(r.outcomes.stats[k]))||
+       !rows(r.outcomes.missed)||!rows(r.outcomes.dodged))throw new Error('统计响应格式异常，请重试');
+    state.data=r;state.updatedAt=Date.now();
+  }catch(e){
+    if(bookReview===state&&state.epoch===viewEpoch&&page==='book'&&id===state.requestId&&e.name!=='AbortError')state.error=e.message||'请求失败';
+  }finally{
+    if(bookReview===state&&id===state.requestId){state.loading=false;renderBookReview()}
+  }
 }
 
 // ================= ◆ 实盘：交易台 =================
