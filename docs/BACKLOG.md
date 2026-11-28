@@ -11,6 +11,7 @@
 - [ ] 日志轮转：data/app.log 超过 20MB 时自动切分
 
 ## P1 用户想要
+- [x] 更换模型 Key / 接口 / 模型后保存即测试连通性，区分额度、认证、限流与网络错误，测试不触发交易（2026-11-28）。
 - [ ] **公式选股（通达信/同花顺风格）**：支持 `MA5:=MA(C,5); CROSS(MA5,MA20) AND V>MA(V,5)*1.5` 这类写法。
       函数至少：MA EMA SMA REF HHV LLV CROSS COUNT SUM ABS MAX MIN IF EVERY EXIST；变量 C O H L V AMOUNT。
       做法：Series 类重载运算符逐日计算，取最后一根是否为真；公式存 DB 表 formulas；网页「选股」页加公式编辑/保存/运行/回测；

@@ -904,7 +904,8 @@ async function pageSettings(){
     <label>内置定时(分,0关)</label>${inp('ai','llm_interval_min','number')}
     <label>外部AI唤醒命令</label>${inp('ai','wakeup_command','text','异动时执行，如 claude -p "$(cat prompts/02_异动调研.md)"')}
     <label>唤醒冷却(分)</label>${inp('ai','wakeup_cooldown_min','number')}
-    <span></span><button class="pri" onclick="saveCfg()">保存</button></div></div>
+    <span></span><div class="row"><button class="pri" onclick="saveCfg(true)">保存并测试连接</button><button onclick="testLLMConnection()">测试已保存连接</button></div>
+    <span></span><div id="llm_test_msg" role="status" aria-live="polite" class="mute">修改 Key / 接口 / 模型并保存后立即校验；决策、委员会模型分别测试。仅发极短请求，不执行交易。</div></div></div>
   <div class="card"><h3>风控</h3><div class="form">${Object.keys(c.risk).map(k=>`<label>${{min_confidence:'最低置信度',max_position_pct:'单票仓位上限(0-1)',max_positions:'最多持仓只数',max_daily_trades:'每日最多成交',daily_loss_limit_pct:'当日熔断(如-0.05)',max_order_value:'单笔上限(0不限)',block_st:'禁买ST',restrict_to_watchlist:'只买自选',max_chase_pct:'追高上限(涨幅%)'}[k]||k}</label>${typeof c.risk[k]=='boolean'?chk('risk',k):inp('risk',k,'number')}`).join('')}
     <span></span><button class="pri" onclick="saveCfg()">保存</button></div></div>
   <div class="card"><h3>行情代理 <span class="mute r">服务器拿不到行情时用</span></h3><div class="form">
@@ -981,7 +982,7 @@ function pickModel(key){const v=$('#sel_'+key).value,inp=$('#in_'+key);
   inp.style.display='none';inp.value=v;
   const m=MODELS.find(x=>x[0]==v);const url=document.querySelector('[data-sec="ai"][data-k="llm_base_url"]');
   if(m&&key=='llm_model'&&url)url.value=m[2]}
-async function saveCfg(){const p={};document.querySelectorAll('[data-sec]').forEach(i=>{const s=i.dataset.sec,k=i.dataset.k;p[s]=p[s]||{};
+async function saveCfg(testModel=false){const p={};document.querySelectorAll('[data-sec]').forEach(i=>{const s=i.dataset.sec,k=i.dataset.k;p[s]=p[s]||{};
   p[s][k]=i.type=='checkbox'?i.checked:(i.type=='number'?+i.value:i.value)});
   p.ai.accounts=[...($('#ai_paper').checked?['paper']:[]),...($('#ai_live').checked?['live']:[])];
   p.universe=p.universe||{};p.universe.boards=[...document.querySelectorAll('.board:checked')].map(x=>x.value);
@@ -990,7 +991,19 @@ async function saveCfg(){const p={};document.querySelectorAll('[data-sec]').forE
   if(document.querySelector('.bkind')){p.wechat_bot=p.wechat_bot||{};p.wechat_bot.push_kinds={};document.querySelectorAll('.bkind').forEach(i=>p.wechat_bot.push_kinds[i.dataset.k]=i.checked)}
   if(document.querySelector('.akind')){p.notify=p.notify||{};const K={};document.querySelectorAll('.akind').forEach(i=>K[i.dataset.k]=i.checked);
     p.notify.accounts={[ACCT]:{enabled:$('#acct_push_on').checked,kinds:K}}}
-  await post('/api/config',p);toast('已保存');status()}
+  const saved=await post('/api/config',p);toast('已保存');status();
+  if(testModel||saved.llm_test_required)await testLLMConnection()}
+let LLM_TESTING=false;
+async function testLLMConnection(){
+  if(LLM_TESTING)return;
+  LLM_TESTING=true;const epoch=viewEpoch;
+  const show=html=>{const el=$('#llm_test_msg');if(epoch===viewEpoch&&el)el.innerHTML=html};
+  show('正在从服务器测试已保存的连接…（每个模型最多等待10秒，不执行交易）');
+  try{const r=await post('/api/llm/test',{});
+    show((r.ok?'✅ ':'❌ ')+esc(r.message)+'<br>'+esc(r.tested_at||'')+(r.results||[]).map(x=>'<br>'+esc(x.model||'未指定模型')+'：'+(x.ok?'✅ ':'❌ ')+esc(x.message)+(x.code?' · HTTP '+esc(x.code):'')+' · '+esc(x.ms)+'ms').join(''));
+    toast(r.ok?'✅ 模型连接测试通过（不代表已完成交易决策）':'❌ 模型连接测试未通过，请查看设置中的结果');
+  }catch(e){show('❌ 测试请求失败：'+esc(e.message||'请稍后重试'))}
+  finally{LLM_TESTING=false}}
 let WXT=null;
 async function wxbotLoad(){const el=$('#wxbot');if(!el)return;let s;try{s=await api('/api/wechat/status')}catch(e){el.innerHTML='<div class="mute">读取失败</div>';return}
   const L=s.login||{};clearTimeout(WXT);

@@ -13,13 +13,75 @@ import re
 import threading
 import time
 import urllib.request
+import urllib.error
+import urllib.parse
 
-from . import agent
+from . import agent, market
 from .config import BASE_DIR, load_config
 
 log = logging.getLogger("llm")
 _lock = threading.Lock()
 _last_call = {"ts": 0}
+_test_lock = threading.Lock()
+
+
+def test_connection():
+    """只验证已保存的模型凭据，不构造行情上下文、不生成或执行交易决策。"""
+    if not _test_lock.acquire(blocking=False):
+        return {"ok": False, "message": "已有连接测试在运行，请稍后再试", "results": []}
+    try:
+        cfg = load_config()["ai"]
+        if not cfg.get("llm_api_key"):
+            return {"ok": False, "message": "未保存 API Key，请先保存后测试", "results": []}
+        url = cfg.get("llm_base_url", "").strip().rstrip("/")
+        try:
+            parsed = urllib.parse.urlsplit(url)
+        except ValueError:
+            return {"ok": False, "message": "API Base URL 无效，请检查设置", "results": []}
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+            return {"ok": False, "message": "API Base URL 无效，请检查设置", "results": []}
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None  # 不把 API Key 转发给重定向地址
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        results = []
+        for model in dict.fromkeys([cfg.get("llm_model"), cfg.get("committee_model") or cfg.get("llm_model")]):
+            started = time.monotonic()
+            result = {"model": model, "ok": False, "code": None}
+            try:
+                payload = {"model": model, "messages": [{"role": "user", "content": "Reply OK only. Connection test, no trading."}],
+                           "max_tokens": 32, "stream": False}
+                req = urllib.request.Request(url + "/chat/completions", data=json.dumps(payload).encode(),
+                                             headers={"Content-Type": "application/json", "Authorization": "Bearer " + cfg["llm_api_key"]})
+                with opener.open(req, timeout=10) as response:
+                    result["code"] = response.status
+                    data = json.loads(response.read(65536).decode("utf-8"))
+                message = data["choices"][0]["message"]
+                if not isinstance(message, dict) or not any(isinstance(message.get(k), str) and message[k].strip()
+                                                           for k in ("content", "reasoning_content")):
+                    raise ValueError("No model response")
+                result.update(ok=True, message="已接通，模型已响应")
+            except urllib.error.HTTPError as exc:
+                result["code"] = exc.code
+                result["message"] = ({401: "API Key 无效或已失效", 403: "当前 Key 无权访问此模型",
+                                      402: "当前 API 账户余额/额度不足", 404: "接口路径或模型名不存在",
+                                      429: "请求限流或额度限制，请稍后重试"}.get(exc.code)
+                                     or ("接口重定向已阻止，请填写最终 API 地址" if 300 <= exc.code < 400
+                                         else "模型服务返回 HTTP %s" % exc.code))
+                exc.close()
+            except (TimeoutError, urllib.error.URLError, OSError):
+                result["message"] = "连接超时或网络不可达，请检查模型接口"
+            except Exception:
+                result["message"] = "接口已响应但返回格式异常，请检查模型兼容性"
+            result["ms"] = round((time.monotonic() - started) * 1000)
+            results.append(result)
+        ok = all(r["ok"] for r in results)
+        return {"ok": ok, "message": "全部模型已接通（仅连接测试，未执行交易）" if ok else "连接测试未全部通过，请查看各模型结果",
+                "tested_at": market.now().strftime("%Y-%m-%d %H:%M:%S"), "results": results}
+    finally:
+        _test_lock.release()
 
 
 def _prompt():

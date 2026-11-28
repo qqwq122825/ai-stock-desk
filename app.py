@@ -312,8 +312,18 @@ def api_wechat_test(q, body):
 
 @route("POST", "/api/config")
 def api_cfg_save(q, body):
+    before = config.load_config()["ai"]
     config.save_config(body)
-    return config.masked_config()
+    after = config.load_config()["ai"]
+    result = config.masked_config()
+    result["llm_test_required"] = any(before.get(k) != after.get(k) for k in
+                                      ("llm_api_key", "llm_base_url", "llm_model", "committee_model"))
+    return result
+
+
+@route("POST", "/api/llm/test")
+def api_llm_test(q, body):
+    return llm.test_connection()
 
 
 @route("GET", "/api/proxy/status")
