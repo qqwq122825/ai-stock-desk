@@ -1500,7 +1500,8 @@ class TestReviewAndHousekeeping(Base):
         r = housekeeping.daily()
         self.assertTrue(os.path.exists(r["backup"]["path"]))
         import zipfile
-        self.assertIn("stock.db", zipfile.ZipFile(r["backup"]["path"]).namelist())
+        snapshot_name = "stock.mysql.jsonl.gz" if db.backend() == "mysql" else "stock.db"
+        self.assertIn(snapshot_name, zipfile.ZipFile(r["backup"]["path"]).namelist())
         self.assertEqual(r["cleanup"]["tick_days"], 0)                         # 默认不清理
         self.assertTrue(os.path.exists(tick_old))
         config.save_config({"housekeeping": {"tick_keep_days": 30}})          # 设了天数才清理

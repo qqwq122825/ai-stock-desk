@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""给 AI 用的命令行接口（不需要网页服务在运行，直接读写 data/stock.db）。
+"""给 AI 用的命令行接口（不需要网页服务在运行，使用配置的数据库）。
 
   python3 agent_cli.py context            # 输出完整决策上下文 JSON（账户/持仓/自选/指标/盘口/信号/历史决策/日志）
   python3 agent_cli.py inbox              # 上次决策之后的新信号/订单/成交（异动唤醒时先看这个）
@@ -31,6 +31,11 @@
   系统维护（给改代码的 AI 用）：
   python3 agent_cli.py health [--hours 24]          # 体检：日志错误、数据源、被拒动作、委员会故障、推送
   python3 agent_cli.py request-restart "改了什么"     # 请求重启加载新代码（只在非交易时段执行）
+  python3 agent_cli.py database status              # 查看数据库后端与连接状态
+  python3 agent_cli.py database init                # 初始化数据库表和默认数据
+  python3 agent_cli.py database import-sqlite --source /path/stock.db
+  python3 agent_cli.py database backup --output /private/stock.mysql.jsonl.gz
+  python3 agent_cli.py database restore --source /private/stock.mysql.jsonl.gz
 
   持仓计划：
   python3 agent_cli.py plans                       # 所有进行中的持仓计划
@@ -137,7 +142,43 @@ def main():
     p.add_argument("symbol")
     p.add_argument("changes", help="JSON")
     p.add_argument("--account", default="paper")
+    p = sub.add_parser("database", help="MySQL 连接、初始化、迁移与备份恢复")
+    operations = p.add_subparsers(dest="database_operation", required=True)
+    operations.add_parser("status", help="只读检查当前数据库连接")
+    operations.add_parser("init", help="初始化表结构与默认数据")
+    operation = operations.add_parser("import-sqlite", help="把 SQLite 一致性快照导入空 MySQL 库")
+    operation.add_argument("--source", required=True, help="SQLite 数据库文件")
+    operation = operations.add_parser("backup", help="备份当前 MySQL 数据库")
+    operation.add_argument("--output", required=True, help="新备份文件路径")
+    operation = operations.add_parser("restore", help="恢复 MySQL 备份到空目标库")
+    operation.add_argument("--source", required=True, help="MySQL 备份文件路径")
     a = ap.parse_args()
+
+    if a.cmd == "database":
+        from core import database_transfer
+        if a.database_operation == "status":
+            backend = db.backend()
+            connection = db._connect()
+            try:
+                query = "SELECT VERSION() AS version" if backend == "mysql" else "SELECT sqlite_version() AS version"
+                version = connection.execute(query).fetchone()["version"]
+            finally:
+                connection.close()
+            result = {"backend": backend, "connected": True, "version": version}
+            if backend == "mysql":
+                settings = db.mysql_settings()
+                result.update({key: settings[key] for key in ("host", "port", "database", "user")})
+            out(result)
+        elif a.database_operation == "init":
+            db.init_db()
+            out({"backend": db.backend(), "initialized": True})
+        elif a.database_operation == "import-sqlite":
+            out(database_transfer.import_sqlite(a.source))
+        elif a.database_operation == "backup":
+            out(database_transfer.backup_mysql(a.output))
+        elif a.database_operation == "restore":
+            out(database_transfer.restore_mysql(a.source))
+        return
 
     db.init_db()
     if a.cmd == "context":

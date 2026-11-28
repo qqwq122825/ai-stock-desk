@@ -1,4 +1,4 @@
-"""SQLite 存储。使用回滚日志(TRUNCATE)模式，便于不同进程/虚拟机共享同一个文件。"""
+"""Database API shared by SQLite files and an explicitly configured MySQL server."""
 import json
 import os
 import sqlite3
@@ -6,6 +6,7 @@ import time
 from contextlib import contextmanager
 
 from .config import DATA_DIR, load_config
+from . import mysql_storage
 
 DB_PATH = os.path.join(DATA_DIR, "stock.db")
 
@@ -96,7 +97,17 @@ DEFAULT_RULES = [
 ]
 
 
+def backend():
+    return mysql_storage.backend()
+
+
+def mysql_settings():
+    return mysql_storage.settings()
+
+
 def _connect():
+    if backend() == "mysql":
+        return mysql_storage.connect()
     os.makedirs(DATA_DIR, exist_ok=True)
     c = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None, check_same_thread=False)
     c.row_factory = sqlite3.Row
@@ -120,6 +131,9 @@ def one(sql, args=()):
 
 
 def run(sql, args=()):
+    if backend() == "mysql":
+        with tx() as connection:
+            return connection.execute(sql, args).lastrowid
     c = _connect()
     try:
         cur = c.execute(sql, args)
@@ -130,15 +144,25 @@ def run(sql, args=()):
 
 @contextmanager
 def tx():
-    """写事务：BEGIN IMMEDIATE 保证并发安全。"""
+    """Serialize writers before reading balances or positions."""
     c = _connect()
+    mysql = backend() == "mysql"
     try:
-        c.execute("BEGIN IMMEDIATE")
+        if mysql:
+            c.begin_write()
+        else:
+            c.execute("BEGIN IMMEDIATE")
         yield c
-        c.execute("COMMIT")
-    except Exception:
+        if mysql:
+            c.commit()
+        else:
+            c.execute("COMMIT")
+    except BaseException:
         try:
-            c.execute("ROLLBACK")
+            if mysql:
+                c.rollback()
+            else:
+                c.execute("ROLLBACK")
         except Exception:
             pass
         raise
@@ -146,9 +170,29 @@ def tx():
         c.close()
 
 
-def init_db():
+def _seed(c):
+    cfg = load_config()
+    now = time.time()
+    first_run = not c.execute("SELECT 1 FROM accounts WHERE id='paper'").fetchone()
+    if first_run:
+        cash = float(cfg["paper"]["initial_cash"])
+        c.execute("INSERT INTO accounts VALUES('paper','模拟盘',?,?,?)", (cash, cash, now))
+    if not c.execute("SELECT 1 FROM accounts WHERE id='live'").fetchone():
+        c.execute("INSERT INTO accounts VALUES('live','实盘',0,0,?)", (now,))
+    if first_run:
+        for s, n, note in DEFAULT_WATCH:
+            c.execute("INSERT OR IGNORE INTO watchlist VALUES(?,?,?,?,?)", (s, n, note, "system", now))
+        for s, t, p, a, cd, note in DEFAULT_RULES:
+            c.execute("INSERT INTO rules(symbol,type,params,action,cooldown_min,note,created_by,created_at)"
+                      " VALUES(?,?,?,?,?,?,?,?)", (s, t, json.dumps(p), a, cd, note, "system", now))
+
+
+def init_db(seed=True):
     c = _connect()
     try:
+        if backend() == "mysql":
+            mysql_storage.initialize(c, SCHEMA, _seed if seed else None)
+            return
         c.executescript(SCHEMA)
         # 迁移：选股结果按账户分开（模拟盘 / 实盘各选各的）
         cols = [r[1] for r in c.execute("PRAGMA table_info(screens)").fetchall()]
@@ -157,20 +201,8 @@ def init_db():
         pcols = [r[1] for r in c.execute("PRAGMA table_info(plans)").fetchall()]
         if "style" not in pcols:      # 迁移：持仓计划记录打法（swing 波段 / momentum 情绪短线）
             c.execute("ALTER TABLE plans ADD COLUMN style TEXT DEFAULT 'swing'")
-        cfg = load_config()
-        now = time.time()
-        first_run = not c.execute("SELECT 1 FROM accounts WHERE id='paper'").fetchone()
-        if first_run:
-            cash = float(cfg["paper"]["initial_cash"])
-            c.execute("INSERT INTO accounts VALUES('paper','模拟盘',?,?,?)", (cash, cash, now))
-        if not c.execute("SELECT 1 FROM accounts WHERE id='live'").fetchone():
-            c.execute("INSERT INTO accounts VALUES('live','实盘',0,0,?)", (now,))
-        if first_run:
-            for s, n, note in DEFAULT_WATCH:
-                c.execute("INSERT OR IGNORE INTO watchlist VALUES(?,?,?,?,?)", (s, n, note, "system", now))
-            for s, t, p, a, cd, note in DEFAULT_RULES:
-                c.execute("INSERT INTO rules(symbol,type,params,action,cooldown_min,note,created_by,created_at)"
-                          " VALUES(?,?,?,?,?,?,?,?)", (s, t, json.dumps(p), a, cd, note, "system", now))
+        if seed:
+            _seed(c)
     finally:
         c.close()
 

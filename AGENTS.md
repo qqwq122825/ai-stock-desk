@@ -12,8 +12,8 @@
 3. 如果没人告诉你是哪个场景：交易时段按 01，收盘后按 04，周末按 05；被要求"维护/升级/修bug"按 07。
 
 技术说明：
-- 零依赖，Python 3.9+ 标准库。`python3 agent_cli.py --help` 看全部命令。
-- 网页 + 实时监控（`python3 app.py`）在用户电脑上常驻；你不需要启动它，`agent_cli.py` 直接读写 `data/stock.db`。
+- Python 3.9+，默认 SQLite 使用标准库；用户启用的 MySQL 后端需安装 requirements.txt。`python3 agent_cli.py --help` 看全部命令。
+- 网页 + 实时监控（`python3 app.py`）常驻；`agent_cli.py` 使用相同数据库配置，可直接运行。MySQL 配置见 `docs/MySQL开发库.md`。
 - 改代码（仅当用户要求）：`core/` 核心，`strategies/` 指标策略，`web/index.html` 网页，`prompts/` 提示词；
   改完跑 `python3 -m unittest discover tests`。
 - 不要改 `data/config.json` 的 `ai.accounts`（实盘授权）、`risk`、`committee`，除非用户明确要求。不要删除文件。

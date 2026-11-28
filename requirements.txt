@@ -1,1 +1,2 @@
-# 本项目只用 Python 3.9+ 标准库，没有第三方依赖。宝塔"安装依赖"可以跳过。
+# SQLite 后端使用 Python 标准库。MySQL 后端通过 PyMySQL 连接。
+PyMySQL[rsa]==1.2.4
