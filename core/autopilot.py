@@ -101,12 +101,29 @@ def status(monitor=None, account="paper"):
     hm = now.hour * 100 + now.minute
     last_dec = db.one("SELECT ts,trigger FROM decisions ORDER BY id DESC LIMIT 1")
     last_screen = db.one("SELECT ts FROM screens WHERE COALESCE(NULLIF(account,''),'paper')=? ORDER BY id DESC LIMIT 1", (account,))
-    try:
-        with open(os.path.join(DATA_DIR, "daily_close.done"), encoding="utf-8") as f:
-            daily_done = f.read().strip() == today
-    except OSError:
-        daily_done = False
     mon = monitor.status if monitor is not None else {}
+    from . import close_job
+    daily_state, daily_note = ("wait" if trading_day else "off"), ""
+    try:
+        job = close_job.read_state(today)
+        if job:
+            daily_state = {"done": "done", "running": "run", "retry_wait": "retry", "exhausted": "error"}[job["status"]]
+            daily_note = job.get("message", "")
+            if (job["status"] != "done" and (hm >= 1700 or not trading_day)
+                    and not (job["status"] == "running" and close_job.busy())):
+                daily_state, daily_note = "error", "收盘流程未完成；已过自动恢复窗口，需人工检查"
+            elif job["status"] == "running" and not close_job.busy():
+                daily_state, daily_note = "retry", "上次运行中断，等待检查点恢复"
+        else:
+            try:
+                with open(os.path.join(DATA_DIR, "daily_close.done"), encoding="utf-8") as f:
+                    legacy = f.read().strip() == today
+            except FileNotFoundError:
+                legacy = False
+            if legacy:
+                daily_state, daily_note = "error", "旧版执行标记，成功状态待核实；不自动重复审核"
+    except (OSError, ValueError, TypeError):
+        daily_state, daily_note = "error", "收盘检查点不可读，已停止自动补跑"
     iv = cfg["ai"].get("llm_interval_min") or 0
     llm_on = llm.enabled()
 
@@ -137,8 +154,8 @@ def status(monitor=None, account="paper"):
              (phase_note if llm_on and iv else "") or ("上次：%s" % _fmt(last_dec["ts"]) if last_dec else "还没有决策")),
         step("盯盘 · 止损止盈", "交易时段每 %s 秒" % cfg["monitor"]["poll_interval_sec"], phase,
              phase_note or ("模拟盘自动执行" if cfg["plans"].get("auto_stop_loss_paper", True) else "只推送提醒")),
-        step("收盘选股 + 委员会", "15:05", "done" if daily_done else ("wait" if trading_day else "off"),
-             mon.get("daily") or ("上次选股：%s" % _fmt(last_screen["ts"]) if last_screen else "还没选过")),
+        step("收盘选股 + 委员会", "15:05（失败恢复至17:00）", daily_state,
+             daily_note or mon.get("daily") or ("上次选股：%s" % _fmt(last_screen["ts"]) if last_screen else "还没选过")),
     ]
     today_cnt = {
         "decisions": db.one("SELECT COUNT(*) n FROM decisions WHERE ts>=?", (t0,))["n"],

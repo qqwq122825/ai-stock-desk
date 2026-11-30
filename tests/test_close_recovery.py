@@ -1,0 +1,456 @@
+"""收盘故障恢复：离线、临时数据目录，不访问生产数据或模型。"""
+import copy
+import datetime
+import json
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+# Must initialise the existing test sandbox before importing application modules.
+from test_core import Base, config, db, SENT
+from core import daily, engine, llm, market
+
+
+class InlineThread:
+    def __init__(self, target, args=(), kwargs=None, **unused):
+        self.target, self.args, self.kwargs = target, args, kwargs or {}
+
+    def start(self):
+        self.target(*self.args, **self.kwargs)
+
+
+class TestCloseRecoveryScheduler(unittest.TestCase):
+    def setUp(self):
+        from core import close_job
+        self.job = close_job
+        tmp = tempfile.TemporaryDirectory(prefix="close_recovery_test_")
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.now = datetime.datetime(2026, 11, 30, 15, 5, tzinfo=market.CN_TZ)
+        self.day = self.now.strftime("%Y%m%d")
+        self.cfg = copy.deepcopy(config.DEFAULTS)
+        self.cfg["ai"].update(accounts=["paper"], llm_enabled=True, llm_api_key="FIXTURE_ONLY")
+        self.cfg["screener"]["auto_daily"] = True
+        self.mon = types.SimpleNamespace(status={})
+        self.success = {"approved": [], "reviewed": [], "errors": []}
+        self.failure = {"approved": [], "reviewed": [], "errors": ["fixture: HTTP 402"]}
+        self.run = self._patch(daily, "run_daily_close", return_value=self.success)
+        self.probe = self._patch(llm, "test_connection", return_value={"ok": True, "results": []})
+        self._patch(llm, "enabled", return_value=True)
+        self._patch(close_job, "DATA_DIR", str(self.directory))
+        self._patch(close_job.threading, "Thread", InlineThread)
+        self._patch(close_job.market, "now", side_effect=lambda: self.now)
+        self._patch(close_job.market, "is_trading_day", return_value=True)
+        self._patch(close_job, "load_config", return_value=self.cfg)
+
+    def _patch(self, target, name, *args, **kwargs):
+        p = patch.object(target, name, *args, **kwargs)
+        value = p.start()
+        self.addCleanup(p.stop)
+        return value
+
+    def poll(self, minutes=0, monitor=None):
+        self.now += datetime.timedelta(minutes=minutes)
+        self.job.poll(monitor or self.mon, self.now, self.cfg)
+
+    def state(self):
+        return self.job.read_state(self.day)
+
+    def test_only_success_writes_done_and_restart_does_not_duplicate(self):
+        self.poll()
+        self.assertEqual(self.run.call_count, 1)
+        self.assertEqual(self.state()["status"], "done")
+        self.assertEqual((self.directory / "daily_close.done").read_text().strip(), self.day)
+        self.poll(minutes=11, monitor=types.SimpleNamespace(status={}))
+        self.assertEqual(self.run.call_count, 1)
+        self.probe.assert_not_called()
+        self.assertFalse(self.job.busy())
+
+    def test_failure_then_recharge_resumes_only_after_backoff(self):
+        self.run.side_effect = [self.failure, self.success]
+        self.poll()
+        self.assertFalse((self.directory / "daily_close.done").exists())
+        self.assertEqual(self.state()["status"], "retry_wait")
+        self.assertEqual(self.state()["attempts"], 1)
+        self.poll(minutes=9)
+        self.assertEqual(self.run.call_count, 1)
+        self.probe.assert_not_called()
+        self.poll(minutes=1, monitor=types.SimpleNamespace(status={}))
+        self.probe.assert_called_once()
+        self.assertEqual(self.run.call_count, 2)
+        self.assertEqual(self.state()["status"], "done")
+
+    def test_failed_short_probe_does_not_reopen_committee(self):
+        self.run.return_value = self.failure
+        self.probe.return_value = {"ok": False, "results": [{"ok": False, "code": 402}]}
+        self.poll()
+        self.poll(minutes=10)
+        self.assertEqual(self.run.call_count, 1)
+        self.assertEqual(self.state()["attempts"], 1)
+        self.assertEqual(self.state()["probes"], 1)
+        self.assertFalse((self.directory / "daily_close.done").exists())
+
+    def test_actual_attempts_are_bounded(self):
+        self.run.return_value = self.failure
+        self.poll()
+        for _ in range(5):
+            self.poll(minutes=10)
+        self.assertEqual(self.run.call_count, 3)
+        self.assertEqual(self.state()["status"], "exhausted")
+        self.assertFalse((self.directory / "daily_close.done").exists())
+
+    def test_probe_attempts_are_bounded(self):
+        self.run.return_value = self.failure
+        self.probe.return_value = {"ok": False, "results": []}
+        self.poll()
+        for _ in range(8):
+            self.poll(minutes=10)
+        self.assertEqual(self.run.call_count, 1)
+        self.assertEqual(self.probe.call_count, 6)
+        self.assertEqual(self.state()["status"], "exhausted")
+
+    def test_old_done_without_checkpoint_is_not_blindly_replayed(self):
+        (self.directory / "daily_close.done").write_text(self.day)
+        self.poll()
+        self.run.assert_not_called()
+        self.probe.assert_not_called()
+        self.assertNotIn("完成：", self.mon.status.get("daily", ""))
+
+    def test_corrupt_state_fails_closed(self):
+        path = Path(self.job.state_path(self.day))
+        path.write_text("{broken", encoding="utf-8")
+        self.poll()
+        self.run.assert_not_called()
+        self.probe.assert_not_called()
+        self.assertEqual(path.read_text(), "{broken")
+        self.assertFalse((self.directory / "daily_close.done").exists())
+
+    def test_window_nontrading_and_disabled_do_not_run(self):
+        for hour, minute in ((9, 30), (15, 4), (17, 0), (20, 0)):
+            self.now = self.now.replace(hour=hour, minute=minute)
+            self.poll()
+        self.now = self.now.replace(hour=15, minute=5)
+        with patch.object(self.job.market, "is_trading_day", return_value=False):
+            self.poll()
+        self.cfg["screener"]["auto_daily"] = False
+        self.poll()
+        self.run.assert_not_called()
+        self.probe.assert_not_called()
+
+    def test_deferred_worker_prevents_duplicate_scheduling(self):
+        queued = []
+
+        class DeferredThread(InlineThread):
+            def start(self):
+                queued.append(self.target)
+
+        with patch.object(self.job.threading, "Thread", DeferredThread):
+            self.poll()
+            self.poll()
+        self.assertEqual(len(queued), 1)
+        self.assertTrue(self.job.busy())
+        try:
+            queued[0]()
+        finally:
+            if self.job.busy():
+                self.job._lock.release()
+        self.assertEqual(self.run.call_count, 1)
+        self.assertFalse(self.job.busy())
+
+    def test_other_process_lock_prevents_execution(self):
+        with patch.object(self.job.fcntl, "flock", side_effect=BlockingIOError):
+            self.poll()
+        self.run.assert_not_called()
+        self.probe.assert_not_called()
+        self.assertFalse(self.job.busy())
+
+    def test_checkpoint_write_failure_prevents_model_work(self):
+        with patch.object(self.job.os, "replace", side_effect=PermissionError("fixture")):
+            self.poll()
+        self.run.assert_not_called()
+        self.probe.assert_not_called()
+        self.assertFalse((self.directory / "daily_close.done").exists())
+        self.assertFalse(self.job.busy())
+
+    def test_interrupted_running_checkpoint_is_resumed_not_assumed_complete(self):
+        st = {"version": 1, "day": self.day, "status": "running", "attempts": 1,
+              "probes": 0, "next_retry": self.now.timestamp() + 600,
+              "checkpoint": {"account_order": ["paper"], "accounts": {}}}
+        Path(self.job.state_path(self.day)).write_text(json.dumps(st))
+        self.poll()
+        self.run.assert_not_called()
+        self.poll(minutes=10)
+        self.probe.assert_called_once()
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.kwargs["checkpoint"], st["checkpoint"])
+        self.assertEqual(self.state()["status"], "done")
+
+    def test_probe_crossing_window_cannot_start_actual_work(self):
+        self.run.return_value = self.failure
+        self.now = self.now.replace(hour=16, minute=49)
+        self.poll()
+
+        def probe():
+            self.now = self.now.replace(hour=17, minute=0)
+            return {"ok": True, "results": []}
+
+        self.probe.side_effect = probe
+        self.poll(minutes=10)
+        self.assertEqual(self.run.call_count, 1)
+        self.assertFalse((self.directory / "daily_close.done").exists())
+
+    def test_noop_poll_does_not_block_idle_restart(self):
+        self.poll()  # finished job
+        with patch.object(self.job.threading, "Thread") as thread:
+            self.poll()
+        thread.assert_not_called()
+        self.assertFalse(self.job.busy())
+        # Waiting for a future retry is also idle, not an active worker.
+        st = self.state()
+        st.update(status="retry_wait", next_retry=self.now.timestamp() + 600)
+        Path(self.job.state_path(self.day)).write_text(json.dumps(st))
+        with patch.object(self.job.threading, "Thread") as thread:
+            self.poll()
+        thread.assert_not_called()
+        self.assertFalse(self.job.busy())
+
+    def test_disabled_or_unauthorized_recovery_is_idle_without_thread(self):
+        self.run.return_value = self.failure
+        self.poll()
+        self.now += datetime.timedelta(minutes=10)
+        with patch.object(self.job.threading, "Thread") as thread, \
+                patch.object(llm, "enabled", return_value=False):
+            self.poll()
+        thread.assert_not_called()
+        self.assertFalse(self.job.busy())
+        self.cfg["ai"]["accounts"] = []
+        with patch.object(self.job.threading, "Thread") as thread:
+            self.poll()
+        thread.assert_not_called()
+        self.assertFalse(self.job.busy())
+        self.probe.assert_not_called()
+        self.assertEqual(self.run.call_count, 1)
+
+    def test_quote_error_does_not_starve_daily_recovery(self):
+        from core import operations
+        calls = []
+        mon = types.SimpleNamespace(
+            status={"loops": 0}, _last_refresh=0,
+            stop_flag=Mock(),
+            daily_close=Mock(side_effect=lambda *args: calls.append("daily")),
+            check_restart=Mock(side_effect=lambda *args: calls.append("restart")),
+            premarket_brief=Mock(),
+        )
+        mon.stop_flag.is_set.side_effect = [False, True]
+
+        def broken_tick(*args):
+            calls.append("tick")
+            raise OSError("fixture-market-failure")
+
+        mon.tick = Mock(side_effect=broken_tick)
+        with patch.object(engine, "load_config", return_value=self.cfg), \
+                patch.object(engine.market, "is_market_open", return_value=False), \
+                patch.object(engine.market, "session_label", return_value="已收盘"), \
+                patch.object(operations, "failure"):
+            engine.Monitor.run(mon)
+        self.assertEqual(calls[:3], ["daily", "restart", "tick"])
+        mon.daily_close.assert_called_once()
+        self.assertIn("fixture-market-failure", mon.status["last_error"])
+
+    def test_running_worker_blocks_restart_without_consuming_request(self):
+        restart = self.directory / "restart.request"
+        restart.write_text("fixture-restart")
+        with patch.object(engine, "RESTART_FLAG", str(restart)), \
+                patch.object(engine.market, "is_trading_session", return_value=False), \
+                patch.object(self.job, "busy", return_value=True), \
+                patch.object(engine.os, "execv") as execute:
+            engine.Monitor.check_restart(self.mon, self.now)
+        self.assertTrue(restart.exists())
+        execute.assert_not_called()
+
+
+class TestDailyCheckpointRecovery(Base):
+    def setUp(self):
+        super().setUp()
+        self.cfg = copy.deepcopy(config.load_config())
+        self.cfg["ai"].update(accounts=["paper"], llm_enabled=True, llm_api_key="FIXTURE_ONLY")
+        self.cfg["screener"].update(committee_top=2, committee_parallel=1, committee_min_score=0.5)
+        self.cands = [{"rank": i + 1, "symbol": s, "name": s, "score": 9 - i,
+                       "price": 10, "pct": 1, "reasons": []}
+                      for i, s in enumerate(("sz000001", "sh600036", "sh600900"))]
+        self.screen = {"screen_id": 1, "candidates": self.cands,
+                       "regime": {"state": "震荡", "position_cap": 0.5}}
+        self.checkpoint = {}
+        self.saved = []
+        self.patches = [patch.object(daily, "load_config", return_value=self.cfg),
+                        patch.object(daily.llm, "enabled", return_value=True),
+                        patch.object(daily.screener, "run", return_value=self.screen),
+                        patch.object(daily.market, "now", return_value=datetime.datetime(
+                            2026, 11, 30, 15, 5, tzinfo=market.CN_TZ))]
+        self.mocks = [p.start() for p in self.patches]
+        for p in self.patches:
+            self.addCleanup(p.stop)
+        from core import housekeeping
+        p = patch.object(housekeeping, "daily", return_value={"ok": True})
+        p.start(); self.addCleanup(p.stop)
+
+    def save(self):
+        self.saved.append(copy.deepcopy(self.checkpoint))
+
+    def result(self, rid, status="approved"):
+        return {"run_id": rid, "status": status, "decision": "buy" if status == "approved" else "wait",
+                "summary": "fixture", "entry_max": 10.2, "stop_loss": 9.4, "target": 11.5,
+                "gate_notes": []}
+
+    def run_close(self):
+        return daily.run_daily_close(checkpoint=self.checkpoint, save_checkpoint=self.save)
+
+    def test_partial_failure_retries_only_original_failed_candidate(self):
+        calls = []
+
+        def review(sym, *args, **kwargs):
+            calls.append(sym)
+            if sym == "sh600036" and calls.count(sym) == 1:
+                return {"status": "error", "summary": "HTTP 402"}
+            return self.result(len(calls))
+
+        with patch.object(daily.committee, "run_builtin", side_effect=review):
+            first = self.run_close()
+            self.assertTrue(first.get("errors"))
+            # Simulate loading persisted JSON into a new process, not reusing object identity.
+            self.checkpoint = json.loads(json.dumps(self.checkpoint))
+            second = self.run_close()
+        self.assertEqual(calls, ["sz000001", "sh600036", "sh600036"])
+        self.assertNotIn("sh600900", calls)
+        self.assertFalse(second.get("errors"))
+        self.assertEqual(self.mocks[2].call_count, 1)
+        self.assertGreaterEqual(len(self.saved), 3)
+
+    def test_completed_wait_is_not_repeated_during_failed_peer_retry(self):
+        calls = []
+
+        def review(sym, *args, **kwargs):
+            calls.append(sym)
+            if sym == "sz000001":
+                return self.result(1, "rejected")
+            if calls.count(sym) == 1:
+                raise TimeoutError("fixture")
+            return self.result(2)
+
+        with patch.object(daily.committee, "run_builtin", side_effect=review):
+            self.run_close()
+            self.run_close()
+        self.assertEqual(calls.count("sz000001"), 1)
+        self.assertEqual(calls.count("sh600036"), 2)
+
+    def test_failed_review_summary_never_says_no_candidates_were_reviewed(self):
+        with patch.object(daily.committee, "run_builtin", return_value={"status": "error", "summary": "HTTP 402"}):
+            result = daily.run_daily_close()
+        self.assertTrue(result["errors"])
+        text = "\n".join(title + "\n" + content for title, content in SENT)
+        self.assertNotIn("今天没有送审", text)
+        self.assertIn("失败", text)
+
+    def test_database_finalized_result_is_reused_after_checkpoint_gap(self):
+        with patch.object(daily.committee, "run_builtin", return_value={"status": "error", "summary": "HTTP 402"}):
+            self.run_close()
+        cp = self.checkpoint["accounts"]["paper"]
+        result = self.result(99, "rejected")
+        db.run("INSERT INTO committee_runs(ts,symbol,account,status,finished_at,final) VALUES(?,?,?,?,?,?)",
+               (cp["started_at"] + 1, "sz000001", "paper", "rejected", cp["started_at"] + 2,
+                json.dumps(result)))
+        with patch.object(daily.committee, "run_builtin", return_value=self.result(100)) as run:
+            self.run_close()
+        self.assertEqual([call.args[0] for call in run.call_args_list], ["sh600036"])
+        self.assertEqual(cp["results"]["sz000001"]["status"], "rejected")
+
+    def test_checkpoint_save_failure_stops_before_any_committee_request(self):
+        with patch.object(daily.committee, "run_builtin") as run:
+            with self.assertRaises(daily.CheckpointError):
+                daily.run_daily_close(checkpoint={}, save_checkpoint=lambda: (_ for _ in ()).throw(
+                    PermissionError("fixture")))
+        run.assert_not_called()
+
+    def test_failed_batch_does_not_start_later_candidates_until_recovery(self):
+        with patch.object(daily.committee, "run_builtin", return_value={"status": "error", "summary": "HTTP 402"}) as run:
+            result = self.run_close()
+        self.assertEqual([call.args[0] for call in run.call_args_list], ["sz000001"])
+        self.assertEqual(len(result["errors"]), 2)
+        self.assertIn("尚未审核", result["errors"][1])
+
+    def test_save_failure_after_first_result_does_not_start_later_batch(self):
+        def fail_after_result():
+            cp = self.checkpoint.get("accounts", {}).get("paper", {})
+            if cp.get("results"):
+                raise PermissionError("fixture")
+
+        with patch.object(daily.committee, "run_builtin", return_value=self.result(1)) as run:
+            with self.assertRaises(daily.CheckpointError):
+                daily.run_daily_close(checkpoint=self.checkpoint, save_checkpoint=fail_after_result)
+        self.assertEqual([c.args[0] for c in run.call_args_list], ["sz000001"])
+
+    def test_recovery_does_not_add_newly_authorized_account(self):
+        with patch.object(daily.committee, "run_builtin", return_value={"status": "error", "summary": "HTTP 402"}):
+            self.run_close()
+        self.cfg["ai"]["accounts"] = ["paper", "live"]
+        # Even with capital, adding live permission after the original plan must not expand the recovery plan.
+        db.run("UPDATE accounts SET cash=50000 WHERE id='live'")
+        with patch.object(daily.committee, "run_builtin", return_value=self.result(10)) as run:
+            self.run_close()
+        self.assertEqual({call.args[1] for call in run.call_args_list}, {"paper"})
+        self.assertEqual(self.checkpoint["account_order"], ["paper"])
+
+    def test_revoked_account_cannot_resume_old_checkpoint(self):
+        with patch.object(daily.committee, "run_builtin", return_value={"status": "error", "summary": "HTTP 402"}) as run:
+            self.run_close()
+            run.reset_mock()
+            self.cfg["ai"]["accounts"] = []
+            self.run_close()
+            run.assert_not_called()
+
+    def test_disabled_model_cannot_resume_failed_candidates(self):
+        with patch.object(daily.committee, "run_builtin", return_value={"status": "error", "summary": "HTTP 402"}) as run:
+            self.run_close()
+            run.reset_mock()
+            with patch.object(daily.llm, "enabled", return_value=False):
+                self.run_close()
+            run.assert_not_called()
+
+
+class TestCloseRecoveryDisplay(Base):
+    def test_inflight_worker_after_cutoff_is_still_running_not_failed(self):
+        from core import autopilot, close_job
+        now = datetime.datetime(2026, 11, 30, 17, 1, tzinfo=market.CN_TZ)
+        with patch.object(autopilot.market, "now", return_value=now), \
+                patch.object(autopilot.market, "is_trading_day", return_value=True), \
+                patch.object(close_job, "read_state", return_value={"status": "running", "message": "运行中"}), \
+                patch.object(close_job, "busy", return_value=True):
+            result = autopilot.status()
+        step = next(s for s in result["steps"] if s["name"] == "收盘选股 + 委员会")
+        self.assertEqual(step["state"], "run")
+        self.assertNotIn("需人工检查", step["note"])
+
+    def test_failed_or_legacy_close_never_displays_completed(self):
+        from core import autopilot, close_job
+        now = datetime.datetime(2026, 11, 30, 16, 0, tzinfo=market.CN_TZ)
+        with tempfile.TemporaryDirectory(prefix="close_display_test_") as directory, \
+                patch.object(autopilot, "DATA_DIR", directory), \
+                patch.object(autopilot.market, "now", return_value=now), \
+                patch.object(autopilot.market, "is_trading_day", return_value=True):
+            (Path(directory) / "daily_close.done").write_text("20261130")
+            with patch.object(close_job, "read_state", return_value=None):
+                result = autopilot.status()
+                step = next(s for s in result["steps"] if s["name"] == "收盘选股 + 委员会")
+                self.assertEqual(step["state"], "error")
+                self.assertIn("待核实", step["note"])
+            for state, expected in (("retry_wait", "retry"), ("exhausted", "error"), ("done", "done")):
+                with patch.object(close_job, "read_state", return_value={"status": state, "message": "fixture"}):
+                    result = autopilot.status()
+                    step = next(s for s in result["steps"] if s["name"] == "收盘选股 + 委员会")
+                    self.assertEqual(step["state"], expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -370,7 +370,7 @@ function paintStatus(s){
 async function status(){try{const s=await api('/api/status',{background:true});window._st=s;paintStatus(s)}catch(e){}}
 
 // ---------- 两个模式共用的小部件 ----------
-const STEP_ST={run:'运行中',done:'今天已完成',wait:'等待时间到',off:'今天不运行'};
+const STEP_ST={run:'运行中',done:'今天已完成',wait:'等待时间到',off:'今天不运行',retry:'等待恢复重试',error:'未完成 · 请检查'};
 function ticker(ov,g){
   const it=ov.indexes.map(i=>`<span><em>${esc(i.name)}</em> <b class="num ${pc(i.pct)}">${f2(i.price)}</b> <span class="num ${pc(i.pct)}">${sg(i.pct)}%</span></span>`);
   if(g&&g.quotes)it.push(`<span class="acc">隔夜外盘 · ${esc(g.summary.mood)}</span>`,...Object.values(g.quotes).map(v=>`<span><em>${esc(v.name)}</em> <span class="num ${pc(v.pct)}">${sg(v.pct)}%</span></span>`));

@@ -18,12 +18,33 @@ from .config import load_config
 log = logging.getLogger("daily")
 
 
-def run_daily_close(progress=None, force=False, accounts=None):
+class CheckpointError(RuntimeError):
+    """持久化失败必须停止，不能当普通候选故障继续花费模型额度。"""
+
+
+def _saver(callback):
+    def save():
+        try:
+            if callback:
+                callback()
+        except Exception as exc:
+            raise CheckpointError("收盘检查点写入失败，已停止") from exc
+    return save
+
+
+def run_daily_close(progress=None, force=False, accounts=None, checkpoint=None, save_checkpoint=None):
     """每个交给 AI 的账户各跑一遍（模拟盘、实盘的选股和委员会互不共用）。默认只有模拟盘。"""
     cfg = load_config()
     if not force and not market.is_trading_day(market.now()):
         return {"skipped": "非交易日"}
     accts = accounts or [a for a in ("paper", "live") if a in cfg["ai"]["accounts"]] or ["paper"]
+    save = _saver(save_checkpoint)
+    if checkpoint is not None:
+        checkpoint.setdefault("account_order", list(accts))
+        checkpoint.setdefault("accounts", {})
+        save()
+        # 恢复沿用原账户名单，但必须仍在当前授权内；绝不新增账户。
+        accts = [a for a in checkpoint["account_order"] if a in cfg["ai"]["accounts"] and a in accts]
     out = {"accounts": {}, "approved": [], "reviewed": []}
     for a in accts:
         if a == "live":
@@ -32,7 +53,10 @@ def run_daily_close(progress=None, force=False, accounts=None):
                 out["accounts"][a] = {"skipped": "实盘还没录入资金，跳过", "approved": [], "reviewed": []}
                 continue
         try:
-            r = _close_one(a, progress)
+            cp = checkpoint["accounts"].setdefault(a, {}) if checkpoint is not None else None
+            r = _close_one(a, progress, checkpoint=cp, save_checkpoint=save)
+        except CheckpointError:
+            raise
         except Exception as e:
             log.exception("收盘流程失败 %s", a)
             r = {"error": str(e), "approved": [], "reviewed": []}
@@ -40,15 +64,27 @@ def run_daily_close(progress=None, force=False, accounts=None):
         out["accounts"][a] = r
         out["approved"] += r.get("approved", [])
         out["reviewed"] += r.get("reviewed", [])
-        if market.now().weekday() == 4:          # 周五：委员会事后对账 + 模拟盘体检周报
+        weekly_sent = checkpoint is not None and checkpoint["accounts"].get(a, {}).get("weekly_sent")
+        if market.now().weekday() == 4 and not r.get("error") and not r.get("errors") and not weekly_sent:
             try:
                 from . import review
                 review.send_weekly(a)
+                if checkpoint is not None:
+                    checkpoint["accounts"].setdefault(a, {})["weekly_sent"] = True
+                    save()
+            except CheckpointError:
+                raise
             except Exception as e:
                 log.warning("周报失败 %s: %s", a, e)
     try:                                         # 每日维护：备份 data、清理旧的秒级行情和会议资料
         from . import housekeeping
-        out["housekeeping"] = housekeeping.daily()
+        if checkpoint is None or not checkpoint.get("housekeeping_done"):
+            out["housekeeping"] = housekeeping.daily()
+            if checkpoint is not None:
+                checkpoint["housekeeping_done"] = True
+                save()
+    except CheckpointError:
+        raise
     except Exception as e:
         log.warning("每日维护失败: %s", e)
     if len(accts) == 1:
@@ -71,14 +107,24 @@ def _screen_with_retry(account, say):
             time.sleep(wait)
 
 
-def _close_one(account, progress=None):
+def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None):
     say = progress or (lambda m: log.info(m))
+    save = _saver(save_checkpoint)
+    cp = checkpoint
+    if cp is not None and cp.get("complete"):
+        return cp["summary"]
     cfg = load_config()
     now = market.now()
     an = "实盘" if account == "live" else "模拟盘"
     t0 = time.time()
     say("每日收盘流程（%s）：选股中…" % an)
-    res = _screen_with_retry(account, say)
+    res = cp.get("screen") if cp is not None else None
+    if res is None:
+        res = _screen_with_retry(account, say)
+        if cp is not None:
+            cp["screen"] = res
+            cp["started_at"] = time.time()
+            save()
     cands = res["candidates"]
     regime = res["regime"]
     summary = {"screen_id": res["screen_id"], "regime": regime.get("state"), "candidates": len(cands),
@@ -96,51 +142,86 @@ def _close_one(account, progress=None):
     if not llm.enabled():
         say("内置大模型未启用，只选股不开委员会")
         n = 0
-    held = {p["symbol"] for p in broker.get_positions(account)}
-    picked, skipped = [], []
-    min_score = cfg["screener"].get("committee_min_score", 0.5)
-    for c in cands:
-        if len(picked) >= n:
-            break
-        if c["score"] < min_score:
-            skipped.append("%s(分太低)" % c["name"]); continue
-        if c["symbol"] in held or committee.approved_run(c["symbol"], account):
-            continue
-        if db.one("SELECT 1 FROM committee_runs WHERE symbol=? AND COALESCE(account,'paper')=? AND ts>? "
-                  "AND status IN ('approved','rejected')", (c["symbol"], account, time.time() - 20 * 3600)):
-            skipped.append("%s(今天审过)" % c["name"]); continue
-        picked.append(c)
+    if cp is not None and "picked" in cp:
+        picked, skipped = cp["picked"], cp.get("skipped", [])
+    else:
+        held = {p["symbol"] for p in broker.get_positions(account)}
+        picked, skipped = [], []
+        min_score = cfg["screener"].get("committee_min_score", 0.5)
+        for c in cands:
+            if len(picked) >= n:
+                break
+            if c["score"] < min_score:
+                skipped.append("%s(分太低)" % c["name"]); continue
+            if c["symbol"] in held or committee.approved_run(c["symbol"], account):
+                continue
+            if db.one("SELECT 1 FROM committee_runs WHERE symbol=? AND COALESCE(account,'paper')=? AND ts>? "
+                      "AND status IN ('approved','rejected')", (c["symbol"], account, time.time() - 20 * 3600)):
+                skipped.append("%s(今天审过)" % c["name"]); continue
+            picked.append(c)
+        if cp is not None:
+            cp.update(picked=picked, skipped=skipped, results={})
+            save()  # 固定候选后才发模型请求；重试不会补位扩展到新的候选
     summary["skipped"] = skipped
 
     def review(c):
+        if cp is not None:
+            current = load_config()
+            if (account not in current["ai"]["accounts"] or not current["screener"].get("auto_daily", True)
+                    or not llm.enabled()):
+                raise RuntimeError("账户授权/自动流程/模型开关已关闭")
+            now = market.now()
+            start = market.datetime.fromtimestamp(cp["started_at"], market.CN_TZ)
+            if now.date() != start.date() or not (1505 <= now.hour * 100 + now.minute < 1700):
+                raise RuntimeError("已超出当天收盘恢复窗口")
+            cached = cp.get("results", {}).get(c["symbol"])
+            if cached:
+                return c, cached
+            # 已落库但检查点尚未来得及保存的最终结论也不重复调用模型。
+            finished = db.one("SELECT id,status,final FROM committee_runs WHERE symbol=? "
+                              "AND COALESCE(account,'paper')=? AND ts>=? "
+                              "AND status IN ('approved','rejected') ORDER BY id DESC LIMIT 1",
+                              (c["symbol"], account, cp["started_at"]))
+            if finished:
+                result = db.jloads(finished["final"], {})
+                return c, dict(result, run_id=finished["id"], status=finished["status"])
         say("委员会审核 %s %s（选股第%d名 %.1f分）…" % (c["name"], c["symbol"], c["rank"], c["score"]))
         return c, committee.run_builtin(c["symbol"], account, "open", trigger="每日收盘自动")
     from concurrent.futures import ThreadPoolExecutor, as_completed
     par = max(1, int(cfg["screener"].get("committee_parallel", 3)))
     with ThreadPoolExecutor(max_workers=par) as ex:
-        futs = {ex.submit(review, c): c for c in picked}
-        for fu in as_completed(futs):
-            c = futs[fu]
-            try:
-                _, r = fu.result()
-                if r.get("status") == "error":
-                    summary["errors"].append("%s: %s" % (c["symbol"], r.get("summary", "委员会调用失败")))
-                    continue
-                item = {"symbol": c["symbol"], "name": c["name"], "rank": c["rank"], "run_id": r["run_id"],
-                        "decision": r.get("decision"), "summary": r.get("summary", "")[:120]}
-                summary["reviewed"].append(item)
-                if r["status"] == "approved":
-                    summary["approved"].append(item)
-                    note = an + "委员会#%d通过：入场≤%s 止损%s 目标%s" % (r["run_id"], r.get("entry_max"),
-                                                          r.get("stop_loss"), r.get("target"))
-                    db.run("INSERT OR REPLACE INTO watchlist VALUES(?,?,?,?,?)",
-                           (c["symbol"], c["name"], note, "daily-close", time.time()))
-                else:
-                    summary["rejected"].append(dict(item, why="；".join(r.get("gate_notes", []))
-                                                    or r.get("summary", "")[:80]))
-            except Exception as e:
-                log.exception("委员会失败 %s", c["symbol"])
-                summary["errors"].append("%s: %s" % (c["symbol"], e))
+        # 分批而非一次排满：故障/检查点写失败后不继续启动剩余收费审核。
+        for offset in range(0, len(picked), par):
+            futs = {ex.submit(review, c): c for c in picked[offset:offset + par]}
+            for fu in as_completed(futs):
+                c = futs[fu]
+                try:
+                    _, r = fu.result()
+                    if r.get("status") not in ("approved", "rejected"):
+                        summary["errors"].append("%s: %s" % (c["symbol"], r.get("summary", "委员会调用失败")))
+                        continue
+                    if cp is not None:
+                        cp["results"][c["symbol"]] = r
+                    item = {"symbol": c["symbol"], "name": c["name"], "rank": c["rank"], "run_id": r["run_id"],
+                            "decision": r.get("decision"), "summary": r.get("summary", "")[:120]}
+                    summary["reviewed"].append(item)
+                    if r["status"] == "approved":
+                        summary["approved"].append(item)
+                        note = an + "委员会#%d通过：入场≤%s 止损%s 目标%s" % (r["run_id"], r.get("entry_max"),
+                                                              r.get("stop_loss"), r.get("target"))
+                        db.run("INSERT OR REPLACE INTO watchlist VALUES(?,?,?,?,?)",
+                               (c["symbol"], c["name"], note, "daily-close", time.time()))
+                    else:
+                        summary["rejected"].append(dict(item, why="；".join(r.get("gate_notes", []))
+                                                        or r.get("summary", "")[:80]))
+                except Exception as e:
+                    log.exception("委员会失败 %s", c["symbol"])
+                    summary["errors"].append("%s: %s" % (c["symbol"], e))
+                if cp is not None:
+                    save()
+            if cp is not None and summary["errors"]:
+                summary["errors"] += ["%s: 前批故障，尚未审核" % c["symbol"] for c in picked[offset + par:]]
+                break
     for k in ("reviewed", "approved", "rejected"):
         summary[k].sort(key=lambda x: x.get("rank", 99))
     summary["seconds"] = round(time.time() - t0)
@@ -156,12 +237,18 @@ def _close_one(account, progress=None):
         lines += ["- %s：%s" % (a["name"], a["summary"]) for a in summary["approved"]]
     if summary["rejected"]:
         lines.append("❌ 未通过：" + "；".join("%s（%s）" % (a["name"], a["why"][:40]) for a in summary["rejected"]))
-    if not summary["reviewed"]:
+    if summary["errors"]:
+        lines.append("⚠️ 审核未完成：%d只调用失败，不能当作投研否决或没有候选；保留成功结果等待恢复。" % len(summary["errors"]))
+    elif not summary["reviewed"]:
         lines.append("今天没有送审（%s）" % (cold if regime.get("position_cap", 1) <= 0 else
                                        "内置大模型未启用" if not llm.enabled() else "候选都已持有或已有结论"))
     if emo.get("themes"):
         lines.append("\n🔥 热门题材：" + "、".join("%s(%d家涨停)" % (t["name"], t["zt"]) for t in emo["themes"][:5]))
     lines.append("\n选股前5：" + "、".join("%s(%.1f)" % (c["name"], c["score"]) for c in cands[:5]))
+    if cp is not None and summary["errors"]:
+        cp["summary"] = summary
+        save()
+        return summary
     notify.send(an + "收盘总结：%s，通过%d只" % (regime.get("state"), len(summary["approved"])), "\n".join(lines),
                 kind="daily", account=account)
     try:
@@ -174,4 +261,7 @@ def _close_one(account, progress=None):
         pass
     say("每日收盘流程完成：通过 %d / 送审 %d，用时 %ds" % (len(summary["approved"]), len(summary["reviewed"]),
                                                 summary["seconds"]))
+    if cp is not None:
+        cp.update(summary=summary, complete=True)
+        save()
     return summary

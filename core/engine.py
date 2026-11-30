@@ -152,13 +152,14 @@ class Monitor(threading.Thread):
                 now = market.now()
                 is_open = market.is_market_open(now)
                 self.status.update(market_open=is_open, session=market.session_label(now))
+                # 行情tick失败不能饿死收盘恢复；任务锁也在维护重启检查之前建立。
+                self.daily_close(now, cfg)
+                self.check_restart(now)
                 if is_open or time.time() - self._last_refresh >= mcfg["offhours_refresh_sec"]:
                     self.tick(cfg, is_open)
                     self._last_refresh = time.time()
                 broker.expire_pending()
                 self.premarket_brief(now)
-                self.daily_close(now, cfg)
-                self.check_restart(now)
                 self.status["last_error"] = None
                 from . import operations
                 operations.success("monitor")
@@ -172,45 +173,15 @@ class Monitor(threading.Thread):
             self.stop_flag.wait(mcfg["poll_interval_sec"] if is_open else 15)
 
     def daily_close(self, now, cfg):
-        """交易日 15:05~17:00 自动跑一次每日收盘流程（后台线程，不阻塞盯盘）。"""
-        if not cfg["screener"].get("auto_daily", True):
-            return
-        t, d = now.hour * 100 + now.minute, now.strftime("%Y%m%d")
-        if not (1505 <= t < 1700) or getattr(self, "_daily_day", None) == d:
-            return
-        if not market.is_trading_day(now):
-            return
-        # 重启后不重复跑：标记文件记录今天已执行
-        marker = os.path.join(DATA_DIR, "daily_close.done")
-        try:
-            with open(marker, encoding="utf-8") as f:
-                if f.read().strip() == d:
-                    self._daily_day = d
-                    return
-        except OSError:
-            pass
-        self._daily_day = d
-        with open(marker, "w", encoding="utf-8") as f:
-            f.write(d)
-
-        def go():
-            from . import daily
-            try:
-                self.status["daily"] = "运行中"
-                r = daily.run_daily_close()   # 按 ai.accounts 分别跑
-                results = [r] + list((r.get("accounts") or {}).values())
-                errs = [str(x["error"]) for x in results if x.get("error")]
-                errs += [str(e) for x in results for e in x.get("errors", [])]
-                self.status["daily"] = ("失败：%s" % errs[0]) if errs else \
-                    "完成：通过%d/送审%d" % (len(r.get("approved", [])), len(r.get("reviewed", [])))
-            except Exception as e:
-                log.exception("每日收盘流程失败")
-                self.status["daily"] = "失败：%s" % e
-                notify.send("每日收盘流程失败", str(e), kind="system")
-        threading.Thread(target=go, daemon=True, name="daily-close").start()
+        """交易日收盘任务：持久化检查点、限次恢复，完成才记 done。"""
+        from . import close_job
+        close_job.poll(self, now, cfg)
 
     def check_restart(self, now):
         """维护 AI 改完代码后写 data/restart.request，程序在非交易时段自己重启加载新代码（同一个窗口内）。"""
+        from . import close_job
+        if close_job.busy():
+            return  # 保留请求；不能在收盘审核中途重启
         path = RESTART_FLAG
         if not os.path.exists(path) or market.is_trading_session(now):
             return
