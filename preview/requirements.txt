@@ -1,0 +1,4 @@
+# Preview only, pure-Python driver. Both official PyPI distributions are pinned.
+PyMySQL==1.2.4 \
+    --hash=sha256:e169bed906168fffd0088925f45b3df024c2775c6fd128da0df773d47c458840 \
+    --hash=sha256:491558165b8e11f3644c5f9cfb30cc9c9111ffd54e53d3aa91b9a0a20be2294f
