@@ -99,13 +99,24 @@ def _prev_trade_date(date):
     return None
 
 
+def _closing_cap(val):
+    """恢复收盘上限，兼容未保存 position_cap 的旧记录；已有的更严上限不放宽。"""
+    cap = STAGE_CAPS[val["stage"]]
+    saved = val.get("position_cap")
+    if isinstance(saved, (int, float)):
+        cap = min(cap, saved)
+    if val.get("dt", 0) >= LOSS_DT:
+        cap = min(cap, STAGE_CAPS["冰点"])
+    return cap
+
+
 def _closing(date):
     """某个交易日收盘后的完整情绪（优先用已保存的；没有就现算并保存）。"""
     try:
         row = db.one("SELECT data FROM emotion_days WHERE date=?", (date,))
         d = db.jloads(row["data"], {}) if row else {}
         if d.get("final") and d.get("stage") and d.get("rule") == RULE_V:   # 旧规则算的结果不沿用，按新规则重算
-            return dict(d, date=date)
+            return dict(d, date=date, position_cap=_closing_cap(d))
     except Exception:
         pass
     return sentiment(date)
@@ -208,9 +219,7 @@ def _intraday(today, hm):
         if down and STAGE_CAPS[down] < STAGE_CAPS[stage]:
             why.append("盘中亏钱效应明显，下调为「%s」" % down)
             stage = down
-    cap = STAGE_CAPS[stage]
-    if stage == base["stage"]:
-        cap = min(cap, base.get("position_cap", cap))      # 昨天收盘已经因跌停多压过上限的，盘中沿用
+    cap = min(STAGE_CAPS[stage], _closing_cap(base))      # 阶段下调也不能丢掉昨天更严格的收盘上限
     if live and live["dt"] >= LOSS_DT and cap > STAGE_CAPS["冰点"]:
         cap = STAGE_CAPS["冰点"]
         why.append("盘中跌停%d只，仓位上限压到 %d%%" % (live["dt"], cap * 100))
@@ -271,7 +280,7 @@ def theme_of(sym, industry=None):
 # ---------------- 每日记录（判断"退潮"要和前一天比；表在 db.SCHEMA 里） ----------------
 def _save_day(date, val):
     try:
-        keep = {k: val[k] for k in ("stage", "zt", "dt", "zb", "zb_rate", "max_lb", "yzt_avg_pct")}
+        keep = {k: val[k] for k in ("stage", "position_cap", "zt", "dt", "zb", "zb_rate", "max_lb", "yzt_avg_pct")}
         keep.update(final=True, rule=val.get("rule"), themes=[{x: t[x] for x in ("name", "zt", "max_lb", "leaders", "rank", "heat")}
                                         for t in val.get("themes") or []])
         db.run("INSERT OR REPLACE INTO emotion_days VALUES(?,?,?)", (date, json.dumps(keep, ensure_ascii=False), time.time()))
