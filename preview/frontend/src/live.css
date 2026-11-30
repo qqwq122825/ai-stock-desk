@@ -1,2 +1,176 @@
-.live-top,.live-nav,.account-switch,.live-actions,.sublinks{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.live-top{justify-content:space-between}.live-nav{border-bottom:1px solid #bfcecf;margin:24px 0;gap:4px}.live-nav a,.account-switch a{font-size:14px;text-decoration:none;color:#47616b;padding:10px 14px}.live-nav a[aria-current]{color:#12675e;font-weight:650;box-shadow:inset 0 -3px #248375}.account-switch{border:1px solid #c6d5d6;padding:3px;border-radius:9px;gap:1px}.account-switch a{border-radius:6px;padding:6px 11px}.account-switch a[aria-current]{background:#174e54;color:white}.legacy,.legacy:visited{color:#fff;text-underline-offset:3px;font-size:13px}.live-desk a:focus-visible{outline:3px solid #d4973d;outline-offset:2px}.live-desk .panel+.panel{margin-top:16px}.live-desk .metrics{margin-top:16px}.live-desk .metrics b{font-size:clamp(16px,2.5vw,27px)}.live-actions{justify-content:flex-end;gap:10px}.live-actions .reload,.live-desk .small-btn{padding:4px 9px;font-size:13px}.live-desk .notice{overflow-wrap:anywhere}.live-desk .ops{margin:0;padding:0;list-style:none}.live-desk .ops li{display:flex;align-items:start;gap:12px;padding:13px 20px;border-top:1px solid #dce5e5}.live-desk .ops li div{flex:1}.live-desk .ops small{color:#55707a;display:block}.live-desk .opinions{padding-left:19px}.live-desk .opinions li{margin:.65em 0}.live-desk .sublinks{margin:6px 0 12px}.live-desk .sublinks button[aria-pressed=true]{font-weight:700;text-decoration:none}.stock-reasons{max-width:34em;font-size:12px;color:#607580;margin-top:3px}.desk-note{color:#567075;font-size:13px}.live-desk .table-title{font-size:17px;padding:0 20px}.live-desk .live-table{min-width:590px}.live-desk .small-cut{white-space:nowrap}.live-desk .notice button{margin-left:10px}.live-desk .metrics b{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.live-desk .subrow td{white-space:normal}.live-desk .field-error{color:#8a3a29;font-size:13px}.live-desk .op-title{font-size:13px;color:#536d73}.live-desk .op-state{padding-top:2px}
-@media(max-width:640px){.live-top{align-items:flex-start;gap:15px}.live-nav a{padding:9px 8px}.live-desk .table-wrap{padding-bottom:3px}.live-desk .live-actions{flex-wrap:nowrap}.live-desk .ops li{padding:12px;gap:9px}.live-desk .metrics>div{min-width:0}}
+/* The sample app also imports this bundle. All rules belong to the live desk only. */
+html.cockpit-document {background:#070d1c; color-scheme:dark}
+.live-shell {
+  --desk-bg: #050a18;
+  --desk-panel: #0d1730;
+  --desk-field: #111f3a;
+  --desk-edge: #21345b;
+  --desk-faint: #192a4a;
+  --desk-text: #e2ecff;
+  --desk-muted: #9aabc9;
+  --desk-accent: #36d7ed;
+  --desk-halo: #22d3ee;
+  --desk-ink: #071b2e;
+  min-height: 100vh; min-height: 100dvh; color: var(--desk-text); color-scheme: dark;
+  font-family: system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+  line-height: 1.5;
+  background:
+    radial-gradient(ellipse 70% 42rem at 5% 8%,#14718a29,transparent 72%),
+    radial-gradient(ellipse 58% 36rem at 95% -8%,#373eb532,transparent 78%),
+    linear-gradient(#24b6d409 1px,transparent 1px) 0 0/44px 44px,
+    linear-gradient(90deg,#24b6d409 1px,transparent 1px) 0 0/44px 44px,var(--desk-bg);
+}
+.live-shell[data-surface="live"] {
+  --desk-accent: #ffc76d; --desk-halo: #ecaa42; --desk-ink: #35230b;
+}
+.live-shell .desk-head {
+  border-bottom: 1px solid #1b405a; background: #060c1df5;
+  box-shadow: 0 12px 30px -24px var(--desk-halo);
+}
+.live-shell .desk-bar,.live-shell .live-desk {
+  width: min(1480px,calc(100% - 48px)); margin-inline: auto; min-width: 0;
+}
+.live-shell .desk-bar {display:flex; align-items:center; gap:clamp(16px,2.3vw,36px); padding-block:11px; min-height:70px}
+.live-shell .desk-brand {display:flex; align-items:center; gap:11px; white-space:nowrap}
+.live-shell .desk-brand b {display:block; font-size:18px; letter-spacing:.095em; line-height:1.25}
+.live-shell .desk-brand small {display:block; font-size:11px; font-weight:600; letter-spacing:.15em; line-height:1.6; color:var(--desk-accent)}
+.live-shell .desk-mark {display:grid; place-items:center; width:37px; height:37px; border-radius:11px; font-size:18px; background:linear-gradient(135deg,#24d3e9,#7f91fb); box-shadow:0 0 22px -5px #25cce6a8}
+.live-shell .live-nav,.live-shell .desk-controls,.live-shell .account-switch,.live-shell .live-actions,.live-shell .sublinks {display:flex; align-items:center}
+.live-shell .live-nav {gap:3px; min-width:0; flex-wrap:wrap}
+.live-shell .live-nav a,.live-shell .account-switch a,.live-shell .desk-tool {text-decoration:none; color:var(--desk-muted); white-space:nowrap}
+.live-shell .live-nav a {position:relative; display:inline-flex; align-items:center; min-height:40px; padding:6px 11px; font-weight:550; font-size:14px}
+.live-shell .live-nav a:hover,.live-shell .desk-tool:hover,.live-shell .account-switch a:hover {color:var(--desk-text)}
+.live-shell .live-nav a[aria-current="page"] {color:var(--desk-accent); font-weight:700}
+.live-shell .live-nav a[aria-current="page"]::after {content:""; position:absolute; bottom:2px; inset-inline:10px; height:2px; border-radius:2px; background:var(--desk-accent); box-shadow:0 0 10px var(--desk-halo)}
+.live-shell .desk-controls {margin-left:auto; gap:9px}
+.live-shell .desk-controls .account-switch,.live-shell .desk-tool,.live-shell .desk-tag {border:1px solid #23395f; border-radius:100px; background:#040918}
+.live-shell .desk-controls .account-switch {padding:3px; gap:1px}
+.live-shell .desk-controls .account-switch a {display:inline-flex; align-items:center; justify-content:center; gap:7px; padding:5px 13px; min-height:30px; font-size:13px; font-weight:650; border-radius:100px}
+.live-shell .account-icon {height:8px; width:8px; display:inline-block; background:currentColor; transform:rotate(45deg)}
+.live-shell .icon-paper {border:1px solid currentColor; box-shadow:inset 0 0 0 1px #30649b; border-radius:2px}
+.live-shell .desk-controls .account-switch a[aria-current="true"] {background:linear-gradient(115deg,#57deec,#86acff); color:#09233d; box-shadow:0 0 15px -5px #42d8ff}
+.live-shell[data-surface="live"] .desk-controls .account-switch a[aria-current="true"] {background:linear-gradient(115deg,#ffe08a,#ffa365); color:#381d08; box-shadow:0 0 15px -5px #f3aa4c}
+.live-shell .desk-tool,.live-shell .desk-tag {display:inline-flex; align-items:center; justify-content:center; gap:5px; padding:6px 11px; min-height:35px; font-size:12px; font-weight:600}
+.live-shell .desk-tool svg {width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round}
+.live-shell .desk-tag {color:#a3dff5}
+.live-shell :is(a,button,[tabindex]):focus-visible {outline:2px solid #bddfff; outline-offset:2px}
+.live-shell .live-desk {padding:16px 0 26px}
+.live-shell .desk-heading {padding:9px 0 21px}
+.live-shell .desk-kicker {color:var(--desk-accent); font-size:11px; font-weight:650; letter-spacing:.13em; margin:0}
+.live-shell .desk-kicker span {color:#537795; margin:0 5px}
+.live-shell .desk-heading h1 {font-size:clamp(24px,3vw,34px); line-height:1.25; margin:5px 0; letter-spacing:.02em}
+.live-shell .desk-intro {color:var(--desk-muted); font-size:14px; margin:0}
+.live-shell .panel {
+  background:linear-gradient(120deg,#10203a64,transparent 62%),var(--desk-panel);
+  border:1px solid var(--desk-edge); border-radius:15px; min-width:0;
+  box-shadow:0 1px 0 #5781b210 inset,0 8px 22px #03081829; overflow:hidden;
+}
+.live-shell .panel+.panel {margin-top:16px}
+.live-shell .panel-head {padding:16px 19px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap}
+.live-shell .panel h2,.live-shell .panel h3 {color:#cddffb; letter-spacing:.035em}
+.live-shell .panel h2 {font-size:17px; margin:0 0 3px}
+.live-shell .panel-head small,.live-shell .metrics span,.live-shell .symbol,.live-shell .stock-reasons,.live-shell .ops small {color:var(--desk-muted)}
+.live-shell .panel-head small {font-size:12px}
+.live-shell .panel .reload,.live-shell .live-actions .link,.live-shell .sublinks .link,.live-shell .panel .account-switch button {
+  border:1px solid #2a476b; color:#bde8f7; background:#112544; padding:5px 10px; min-height:31px;
+  border-radius:7px; text-decoration:none; font-size:13px; font-weight:550;
+}
+.live-shell .panel button:not(:disabled):hover {border-color:#4e97b5; color:#e6faff}
+.live-shell .reload:disabled {opacity:.64; cursor:wait}
+.live-shell .live-actions,.live-shell .sublinks,.live-shell .panel .account-switch {gap:7px; flex-wrap:wrap}
+.live-shell .live-actions {justify-content:flex-end; flex-wrap:nowrap; white-space:nowrap}
+.live-shell .live-actions .link {background:transparent; color:#a7c8e5; border:0; border-radius:3px; padding:3px 2px; text-underline-offset:4px}
+.live-shell .live-actions .link:hover,.live-shell .live-actions .link:focus-visible {text-decoration:underline; color:#e4f6ff}
+.live-shell .sublinks {margin-bottom:12px}
+.live-shell .sublinks .link[aria-pressed=true],.live-shell .panel .account-switch button[aria-pressed=true] {background:#18394c; border-color:#397d94; color:#9cf2ff; border-radius:7px}
+.live-shell .table-wrap {max-width:100%; overflow-x:auto; scrollbar-color:#385075 transparent}
+.live-shell table {color:var(--desk-text); font-size:13px; font-variant-numeric:tabular-nums}
+.live-shell th,.live-shell td {border-top:1px solid var(--desk-faint); padding:10px 17px}
+.live-shell th {background:#0a152b; color:#a6badb; letter-spacing:.04em; font-size:12px; font-weight:600}
+.live-shell .live-table {min-width:590px}
+.live-shell .small-cut {white-space:nowrap}
+.live-shell .symbol,.live-shell .rank,.live-shell .score,.live-shell .metrics b,.live-shell code {font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+.live-shell .symbol {font-size:11px}
+.live-shell .stock-reasons {max-width:42em; font-size:12px; margin-top:3px}
+.live-shell .selected,.live-shell .subrow td {background:#10223b}
+.live-shell .subrow td {white-space:normal}
+.live-shell .detail {border-color:#428ba0}
+.live-shell .detail p,.live-shell .detail small,.live-shell .detail code,.live-shell .opinions small {color:var(--desk-muted)}
+.live-shell .detail p.fault,.live-shell .field-error {color:#ffa9ad}
+.live-shell .pill {background:#1b2b46; color:#bac9df; border:1px solid #314764; padding:2px 8px}
+.live-shell .pill.good {background:#112b2b; border-color:#225444; color:#7ce8b2}
+.live-shell .pill.bad {background:#321e2b; border-color:#673544; color:#ffabb4}
+.live-shell .pill.warn,.live-shell .notice.warn {background:#30291c; border-color:#645234; color:#f6d48c}
+.live-shell .pill.blue {background:#122b45; border-color:#2a547d; color:#90d4ff}
+.live-shell .metrics {margin:0 18px 14px; border:1px solid var(--desk-edge); border-radius:10px; background:#0b172d}
+.live-shell .metrics>div {min-width:0; border-color:var(--desk-faint)}
+.live-shell .metrics b {font-size:clamp(17px,2.4vw,27px); color:#dcf3ff; font-variant-numeric:tabular-nums; overflow-wrap:anywhere}
+.live-shell .table-title {font-size:16px; padding:0 18px; margin:18px 0 9px}
+.live-shell .notice {padding:16px 19px; color:#adbfdb; overflow-wrap:anywhere}
+.live-shell .notice.error {background:#311a2b; color:#ffb6c0; border-left:3px solid #d66883}
+.live-shell .notice a,.live-shell .link {color:#99e6f9}
+.live-shell .ops {list-style:none; padding:0; margin:0}
+.live-shell .ops li {display:flex; align-items:flex-start; gap:10px; padding:12px 19px; border-top:1px solid var(--desk-faint)}
+.live-shell .ops li div {flex:1; min-width:0}
+.live-shell .ops b {font-size:14px}
+.live-shell .ops small {display:block; font-size:12px}
+.live-shell .op-state {background:#101f34; border:1px solid #2b415f; border-radius:5px; color:#bccbe1; font-size:12px; padding:1px 7px; white-space:nowrap}
+.live-shell .opinions {padding-left:18px}
+.live-shell .opinions li {margin:9px 0}
+.live-shell footer {margin-top:16px; color:#96a7c8; font-size:12px}
+.live-shell footer a {text-underline-offset:3px}
+@media(max-width:1120px) {
+  .live-shell .desk-bar {display:grid; grid-template-columns:auto 1fr; gap:5px 16px; padding-block:9px}
+  .live-shell .desk-controls {grid-area:1/2; justify-self:end}
+  .live-shell .live-nav {grid-area:2/1/3/3}
+}
+@media(max-width:860px) {
+  .live-shell .desk-bar,.live-shell .live-desk {width:calc(100% - 32px)}
+  .live-shell .desk-bar {grid-template-columns:minmax(0,1fr); gap:4px}
+  .live-shell .live-nav,.live-shell .desk-controls {grid-area:auto}
+  .live-shell .desk-controls {justify-self:start; margin-left:0}
+  .live-shell .live-nav a {min-height:36px}
+}
+@media(max-width:540px) {
+  .live-shell .desk-bar,.live-shell .live-desk {width:calc(100% - 24px)}
+  .live-shell .live-desk {padding-top:12px}
+  .live-shell .live-nav {gap:1px}
+  .live-shell .live-nav a {padding:6px 7px; font-size:13px}
+  .live-shell .live-nav a[aria-current="page"]::after {inset-inline:7px}
+  .live-shell .panel-head,.live-shell .notice {padding:13px}
+  .live-shell th,.live-shell td {padding:9px}
+  .live-shell .live-actions {flex-wrap:nowrap}
+  .live-shell .ops li {padding:11px 13px}
+  .live-shell .metrics {margin-inline:10px}
+  .live-shell .metrics>div {padding-inline:8px}
+}
+@media(prefers-reduced-motion:reduce) {
+  .live-shell *, .live-shell *::before, .live-shell *::after {scroll-behavior:auto}
+}
+
+/* Small touch screens: keep stock, status and actions in the same viewport.
+   The numeric column moves to the top right; the secondary action remains text. */
+@media(max-width:620px) {
+  .live-shell .live-table {display:block; min-width:0; max-width:100%}
+  .live-shell .live-table thead {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%)}
+  .live-shell .live-table tbody {display:block}
+  .live-shell .live-table tbody>tr:not(.subrow) {
+    display:grid;
+    grid-template-columns:2.1rem minmax(0,1fr) auto auto;
+    grid-template-areas:"rank stock stock figure" "state state acts acts";
+    align-items:start; gap:7px 7px; padding:13px;
+    border-top:1px solid var(--desk-edge);
+  }
+  .live-shell .live-table tbody>tr:not(.subrow)>td {display:block; min-width:0; padding:0; border:0}
+  .live-shell .live-table td:nth-child(1) {grid-area:rank}
+  .live-shell .live-table td:nth-child(2) {grid-area:stock}
+  .live-shell .live-table td:nth-child(3) {grid-area:figure}
+  .live-shell .live-table td:nth-child(4) {grid-area:state; align-self:center}
+  .live-shell .live-table td.action {grid-area:acts; align-self:center}
+  .live-shell .live-table .rank {color:#9cabcd; font-size:12px; padding-top:2px}
+  .live-shell .live-table .stock-reasons {font-size:12px; line-height:1.5; overflow-wrap:anywhere}
+  .live-shell .live-table .small-cut {font-size:12px; text-align:right; color:#bdd8e8; font-variant-numeric:tabular-nums}
+  .live-shell[data-page=screen] .live-table .small-cut::before {content:"得分 "; color:var(--desk-muted); font-size:11px}
+  .live-shell[data-page=reviews] .live-table .small-cut {max-width:7.5em; white-space:normal}
+  .live-shell .live-table tr.subrow,.live-shell .live-table .subrow td {display:block}
+}

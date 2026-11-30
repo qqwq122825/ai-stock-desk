@@ -1,0 +1,131 @@
+// Offline smoke & screenshots of the *shipped* Vue entry. No production session, data, or model.
+// Run: node tests/cockpit-visual.mjs [static-dir] [artifacts-dir] [before|after]
+// Chrome is a new headless subprocess with a temporary profile and a private debugging pipe.
+// Requires Node 20+ and local Chrome/Chromium (CHROME_BIN may override the executable).
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import {spawn} from 'node:child_process'
+import {readFile,writeFile,mkdir,mkdtemp,rm} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import path from 'node:path'
+import {fileURLToPath} from 'node:url'
+const [dir=fileURLToPath(new URL('../../../web/v2/',import.meta.url)),output,mode='after']=process.argv.slice(2)
+assert(['before','after'].includes(mode))
+const dest=output || await mkdtemp(path.join(tmpdir(),'cockpit-visual-results-'))
+await mkdir(dest,{recursive:true})
+const bin=process.env.CHROME_BIN || (process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':'chromium')
+const mime={'index.html':'text/html','v2-app.js':'text/javascript','v2-app.css':'text/css'}
+const assets=new Map(await Promise.all(Object.keys(mime).map(async n=>[n,await readFile(path.join(dir,n))])))
+const paper={account:'paper',equity:102345.67,cash:92345.67,market_value:10000,positions:[{name:'演示持仓'}],today_trades:0,total_pnl:2345.67,total_pnl_pct:2.35,day_pnl:-56.50,day_pnl_pct:-0.06}
+const live={account:'live',equity:6543.21,cash:6543.21,market_value:0,positions:[],today_trades:0,total_pnl:0,total_pnl_pct:0,day_pnl:null,day_pnl_pct:null}
+const quotes=[['样例指数甲',3421.19,1.13],['样例指数乙',8765.43,-1.82],['样例指数丙',2345.61,0],['样例指数丁',4321.54,null]].map(([name,price,pct],i)=>({symbol:'FIX'+i,name,price,pct}))
+const steps=[['盘前简报','09:00'],['AI 巡检决策','交易时段每 10 分钟'],['盯盘 · 止损止盈','交易时段每 3 秒'],['收盘选股 + 委员会','15:05']].map(([name,when])=>({name,when,state:'wait',note:'等待交易时段'}))
+const stocks=[
+  ['星河样本','智能制造',9.1],['远航样本','通用设备',8.8],['云帆样本','通信设备',8.3],['晨光样本','半导体',8.0],['澄海样本','新能源',7.7],['云杉样本','软件服务',7.4]
+].map(([name,industry,score],i)=>({name,industry,score,rank:i+1,symbol:'FIX-'+(i+1),reasons:['行业相对强度','成交量变化']}))
+const reviewRows=['approved','error','error','rejected','rejected'].map((status,i)=>({...stocks[i],status,account:'paper',id:20-i,decision:i===3?'wait':null}))
+let scenario='data';const requests=[], errors=[]
+const srv=http.createServer((req,res)=>{
+  const url=new URL(req.url,'http://127.0.0.1'), n=url.pathname==='/v2/'?'index.html':url.pathname.startsWith('/v2/')?url.pathname.substring(4):''
+  if(assets.has(n)){res.writeHead(200,{'Content-Type':mime[n]+'; charset=utf-8','Cache-Control':'no-store'});res.end(assets.get(n));return}
+  if(url.pathname==='/favicon.ico'){res.writeHead(204);res.end();return}
+  requests.push([req.method,req.url]);const a=url.searchParams.get('account')
+  let data
+  if(req.method!=='GET'){res.writeHead(405);res.end();return}
+  if(url.pathname==='/api/status')data={now:'2026-12-01 08:45:00',session:'盘前',started_at:1780000000,monitor:scenario==='offline'?'未运行':'运行中'}
+  else if(url.pathname==='/api/autopilot'&&['live','paper'].includes(a))data={ai_accounts:['paper'],llm_enabled:true,market_open:false,trading_day:true,phase_note:'9:30 开盘后开始',today:{committee:0,approved:0,decisions:0},steps}
+  else if(url.pathname==='/api/overview')data={accounts:{paper,live},indexes:scenario==='data'?quotes:[]}
+  else if(url.pathname==='/api/screen')data={latest:{account:a,ts:'12-01 15:08',candidates:stocks}}
+  else if(url.pathname==='/api/committee')data=reviewRows
+  else if(url.pathname==='/api/recovery/status')data={account:a,state:'outside_window',day:'20261201',label:'当日自动恢复窗口已结束',next_check_at:null,interval_sec:600,pending_symbols:[],monitor_running:true}
+  else {res.writeHead(404);res.end();return}
+  res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data))
+})
+await new Promise(ok=>srv.listen(0,'127.0.0.1',ok))
+const profile=await mkdtemp(path.join(tmpdir(),'cockpit-qa-chrome-'))
+const child=spawn(bin,['--headless','--disable-gpu','--disable-background-networking','--disable-sync','--disable-extensions','--no-first-run','--remote-debugging-pipe','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','ignore','pipe','pipe']})
+let seq=0, carry=Buffer.alloc(0),session,ended=false
+const pending=new Map()
+function send(method,params={},sessionId){
+  return new Promise((ok,no)=>{
+    const id=++seq
+    if(ended){no(Error('Chrome stopped'));return}
+    const timer=setTimeout(()=>{pending.delete(id);no(Error('Chrome timeout: '+method))},10000)
+    pending.set(id,{ok,no,timer});child.stdio[3].write(JSON.stringify({id,method,params,sessionId})+'\0')
+  })
+}
+child.stdio[4].on('data',chunk=>{
+  carry=Buffer.concat([carry,chunk]);let i
+  while((i=carry.indexOf(0))>=0){
+    const data=JSON.parse(carry.subarray(0,i).toString());carry=carry.subarray(i+1)
+    const job=pending.get(data.id)
+    if(job){clearTimeout(job.timer);pending.delete(data.id);data.error?job.no(Error(data.error.message)):job.ok(data.result)}
+    else if(data.method==='Runtime.exceptionThrown')errors.push(data.params.exceptionDetails.text+': '+(data.params.exceptionDetails.exception?.description||''))
+  }
+})
+function stopPending(reason){ended=true;for(const j of pending.values()){clearTimeout(j.timer);j.no(Error(reason))}pending.clear()}
+child.once('error',e=>stopPending('Chrome failed: '+e.message));child.once('exit',()=>stopPending('Chrome exited'))
+const call=(m,p)=>send(m,p,session)
+async function js(expression){const r=await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});assert(!r.exceptionDetails,r.exceptionDetails?.exception?.description||r.exceptionDetails?.text);return r.result.value}
+async function until(expr){for(let i=0;i<80;i++){if(await js(expr))return;await new Promise(ok=>setTimeout(ok,50))}throw Error('render timeout: '+expr)}
+async function layout(w,h){await call('Emulation.setDeviceMetricsOverride',{width:w,height:h,deviceScaleFactor:1,mobile:false})}
+async function snap(label){const png=Buffer.from((await call('Page.captureScreenshot',{format:'png'})).data,'base64');const name=mode+'-'+label+'.png';await writeFile(path.join(dest,name),png);console.log(name,png.readUInt32BE(16)+'x'+png.readUInt32BE(20))}
+async function bounds(){const b=await js('({view:innerWidth,page:document.documentElement.scrollWidth})');assert(b.page<=b.view+1,JSON.stringify(b))}
+try{
+  const target=await send('Target.createTarget',{url:'about:blank'})
+  session=(await send('Target.attachToTarget',{targetId:target.targetId,flatten:true})).sessionId
+  await call('Page.enable');await call('Runtime.enable')
+  await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'}]})
+  await layout(1440,900)
+  await call('Page.navigate',{url:'http://127.0.0.1:'+srv.address().port+'/v2/#paper/home'})
+  await until("document.body?.innerText.includes('102,345.67')")
+  await js('document.fonts.ready.then(()=>true)');await bounds();await snap('desktop-paper')
+  if(mode==='after'){
+    const result=await js(`(()=>{
+      const t=s=>document.querySelector(s)?.textContent.trim(), up=document.querySelector('.ck-quote .ck-up'),down=document.querySelector('.ck-quote .ck-down')
+      const color=el=>(getComputedStyle(el).color.match(/\\d+/g)||[]).map(Number)
+      return {orb:t('.ck-orb-label b'),badge:t('.ck-flag'),eq:t('.ck-equity'),pnl:t('.ck-pnl'),up:color(up),down:color(down),
+        zero:document.querySelector('.ck-market-copy').innerText.includes('0.00%'),unknown:document.querySelector('.ck-market-copy').innerText.includes('—'),
+        animated:document.querySelector('.ck-flight').getAnimations({subtree:true}).length}
+    })()`)
+    assert.equal(result.orb,'待命');assert.match(result.badge,/自动驾驶.*开/);assert.equal(result.eq,'102,345.67')
+    assert.match(result.pnl,/\+2,345.67/);assert.match(result.pnl,/-56.50/);assert(result.up[0]>result.up[1]&&result.down[1]>result.down[0],'A-share colours');assert(result.zero && result.unknown,'quote null ≠ 0');assert.equal(result.animated,0,'reduced motion')
+  }
+  await layout(390,844);await bounds();await snap('mobile-paper')
+  if(mode==='after'){
+    await layout(802,820);await bounds();const stack=await js("document.querySelector('.ck-assets').getBoundingClientRect().top>=document.querySelector('.ck-orb').getBoundingClientRect().bottom");assert(stack,'tablet cockpit should stack');await snap('tablet-paper')
+    await layout(390,844);scenario='empty'
+    await js("document.querySelector('a[href=\"#live/home\"]').click()")
+    await until("document.querySelector('.ck-equity')?.textContent==='6,543.21'");await bounds()
+    const text=await js('document.body.innerText')
+    assert.match(text,/暂无可用指数行情/);assert.match(text,/只读/);assert(!text.includes('102,345.67'));assert.match(await js("document.querySelector('.ck-pnl').innerText"),/0\.00/);assert.match(await js("document.querySelector('.ck-pnl').innerText"),/—/);assert.equal(await js("document.querySelectorAll('.ck-quote').length"),0)
+    await snap('mobile-live');scenario='offline'
+    await js("document.querySelector('a[href=\"#paper/home\"]').click()");await until("document.querySelector('.ck-orb-label b')?.textContent==='未启动'")
+    assert(!await js("document.querySelector('.ck-flag').textContent.includes('自动驾驶 · 开')"))
+    scenario='data';await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'no-preference'}]});await call('Page.reload')
+    await until("document.querySelector('.ck-pause')");assert(await js("getComputedStyle(document.querySelector('.ck-moving')).animationName!=='none'"))
+    await js("document.querySelector('.ck-pause').click()");await until("getComputedStyle(document.querySelector('.ck-moving')).animationPlayState==='paused'")
+  }
+  if(mode==='after'){
+    await layout(1440,900);await js("document.querySelector('a[href=\"#paper/screen\"]').click()")
+    await until("document.body.innerText.includes('星河样本') && document.body.innerText.includes('当日自动恢复窗口已结束')");await bounds()
+    await snap('candidates-desktop')
+    await layout(390,844);await bounds();await snap('candidates-mobile')
+    await js("document.querySelector('.rv-filter').click()");await until("document.querySelector('.rv-filter')?.getAttribute('aria-pressed')==='true'")
+    const shown=await js("Array.from(document.querySelectorAll('.live-table .rank'),n=>n.innerText)")
+    assert.deepEqual(shown,['2','3']);assert(!await js("document.querySelector('.rv-status').innerText.includes('计划检查')"))
+    await bounds();await snap('candidates-failures-mobile')
+  }
+  assert.deepEqual(errors,[]);assert(requests.every(([method,u])=>method==='GET' && ['/api/status','/api/autopilot','/api/overview','/api/committee','/api/screen','/api/recovery/status'].includes(u.split('?')[0])))
+  // Resizing, pausing the ticker and reading quote chips must not add API traffic.
+  const reads=mode==='before'?1:4
+  for(const endpoint of ['/api/status','/api/autopilot','/api/overview'])assert.equal(requests.filter(([,u])=>u.split('?')[0]===endpoint).length,reads,endpoint)
+  const summary={mode, fixtureOnly:true, viewports:['1440x900','390x844',...(mode==='after'?['802x820']:[])],requests,errors,writes:0}
+  await writeFile(path.join(dest,mode+'-visual-checks.json'),JSON.stringify(summary,null,2)+'\n')
+  console.log('PASS '+mode+': '+summary.viewports.join(', ')+'; local fixture GETs='+requests.length+', writes=0, browser errors=0.')
+}finally{
+  try{await send('Browser.close')}catch{}
+  if(child.pid&&!ended)child.kill('SIGTERM')
+  srv.closeAllConnections();srv.close()
+  await rm(profile,{recursive:true,force:true,maxRetries:5,retryDelay:150})
+}

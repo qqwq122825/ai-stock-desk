@@ -10,11 +10,17 @@ import {fileURLToPath} from 'node:url'
 const dist=fileURLToPath(new URL('../dist/',import.meta.url))
 const index=await readFile(path.join(dist,'index.html'),'utf8')
 const who=process.env.CHROME_BIN || (process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':'chromium')
-const base={id:4,account:'paper',symbol:'FIX-A',name:'模拟样本甲',status:'error'}
+const screenTs=Math.floor(Date.now()/1000)-120
+const base={id:4,ts:screenTs+1,account:'paper',symbol:'FIX-A',name:'模拟样本甲',status:'error'}
 const second={id:3,account:'paper',symbol:'FIX-B',name:'模拟样本乙',status:'rejected',decision:'wait'}
 let requests=[],posted=false,reads=0,usageReads=0
 const latest=()=>({...base,id:5,status:reads>=2?'approved':'running'})
 const acc=a=>({account:a,positions:[],equity:a==='paper'?12345:6789})
+const planned=Math.floor(Date.now()/1000)+600
+const plannedLabel=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hourCycle:'h23',timeZone:'Asia/Shanghai'}).format(planned*1000)
+const recovery=a=>({account:a,screen_id:27,day:'20300104',state:a==='paper'?'waiting':'outside_window',
+  label:a==='paper'?'等待下次连接检查':'不在收盘恢复时段',next_check_at:a==='paper'?planned:null,interval_sec:600,window:'15:05–17:00',
+  attempts:1,max_attempts:3,probes:1,max_probes:6,pending_symbols:a==='paper'?['FIX-A']:[],monitor_running:true})
 const probe=`(async()=>{
   const wait=async fn=>{let x;for(let i=0;i<180;i++){if(x=fn())return x;await new Promise(r=>setTimeout(r,70))}throw Error('超时: '+fn)}
   const text=(sel,s,root=document)=>[...root.querySelectorAll(sel)].find(x=>x.textContent.trim()===s)
@@ -24,18 +30,36 @@ const probe=`(async()=>{
   try{
     await wait(()=>has('12,345.00'));click('a','今日选股')
     await wait(()=>text('button','重试审核'));const old=location.href
+    const summary=()=>document.querySelector('[aria-label="审核进度与故障恢复"]')
+    const nd=(label,n)=>[...summary().querySelectorAll('li')].some(li=>li.innerText.includes(label) && li.querySelector('b')?.textContent===String(n))
+    await wait(()=>summary()?.innerText.includes('等待下次连接检查'))
+    check(summary().innerText.includes('计划检查') && summary().innerText.includes('${plannedLabel}') && summary().innerText.includes('北京时间'),'未显示服务端计划检查时间')
+    check(nd('审核出错',1) && nd('等条件',1) && nd('未见审核',1),'候选状态统计不正确')
+    click('button','只看失败');await wait(()=>text('button','显示全部') && !text('strong','模拟样本乙'))
     const row=text('strong','模拟样本甲').closest('tr')
+    check(row.innerText.includes('本批待恢复'),'已计划的同批次失败候选无恢复指示')
+    check(!text('strong','模拟样本丙') && row.querySelector('.rank').innerText==='2','失败筛选改变原排名或显示未审核')
     check([...document.querySelectorAll('button')].filter(b=>b.innerText==='重试审核').length===1,'等待/未通过错误地显示了重试')
     text('button','查看详情',row).click();await wait(()=>has('会议 #4') && has('样本意见'))
+    check(location.href===old && row.isConnected,'查看详情意外跳转')
     let count=0;window.confirm=m=>{if(!m.includes('消耗额度'))throw Error('未告知模型费用');return ++count>1}
     text('button','重试审核',row).click();await new Promise(r=>setTimeout(r,0));await wait(()=>text('button','重试审核',row) && !text('button','重试审核',row).disabled)
     text('button','重试审核',row).click()
     await wait(()=>has('会议 #5'));await wait(()=>text('span','已通过',row))
-    check(location.href===old && row.isConnected,'重试触发导航或重建了原行')
+    check(location.href===old && row.isConnected && text('strong','模拟样本甲'),'开启失败筛选后的重试意外跳转或丢失进度行')
+    await wait(()=>summary().innerText.includes('本次重试的 1 行保留'))
+    check(!row.innerText.includes('本批待恢复'),'已成功的新会议冒用旧会议的故障恢复标记')
+    check(nd('审核出错',0) && nd('已通过',1),'重试成功后故障计数没有更新')
+    click('button','显示全部');await wait(()=>text('strong','模拟样本乙') && text('strong','模拟样本丙'))
     click('a','投研委员会');await wait(()=>text('h1','投研委员会') && text('strong','模拟样本甲'))
+    check(nd('审核出错',0) && nd('已通过',1) && nd('等条件',1),'委员会按历史失败次数而不是最近结论统计')
+    click('button','只看失败');await wait(()=>has('当前列表没有审核失败的股票'))
+    click('button','显示全部');await wait(()=>text('strong','模拟样本甲'))
     click('button','查看详情');await wait(()=>has('样本意见'))
     click('button','#4');await wait(()=>has('会议 #4'))
     click('a','实盘 · 只读');await wait(()=>has('这个账户尚无会议记录。'))
+    await wait(()=>summary()?.innerText.includes('不在收盘恢复时段'))
+    check(!summary().innerText.includes('计划检查') && !summary().innerText.includes('${plannedLabel}'),'恢复窗口已结束仍显示下次计划')
     check(!has('模拟样本甲') && !text('button','重试审核'),'跨账户串数据或写操作')
     click('a','持仓成交');await wait(()=>has('6,789.00') && has('当前账户没有成交记录。'))
     click('a','模型用量');await wait(()=>has('尚无用量账本'))
@@ -65,6 +89,7 @@ const srv=http.createServer(async(req,res)=>{
     case '/api/autopilot':data={today:{committee:0},steps:[]};break
     case '/api/overview':data={accounts:{paper:acc('paper'),live:acc('live')}};break
     case '/api/trades':data=[];break
+    case '/api/recovery/status': assert(['paper','live'].includes(a)); data=recovery(a);break
     case '/api/llm/usage':{
       const b={calls:2,successes:1,failures:1,unknown_usage_calls:1,
         token_totals:{prompt_tokens:1234,completion_tokens:0,total_tokens:null},known_token_calls:{prompt_tokens:1,completion_tokens:1,total_tokens:0}}
@@ -72,7 +97,7 @@ const srv=http.createServer(async(req,res)=>{
       data=usageReads===1?{metering_available:false,error:null}:usageReads===2?{metering_available:false,error:'fixture error'}:
         {...b,metering_available:true,error:null,truncated:true,malformed_lines:0,by_source:{decision:b},by_model:{'model-fixture':b}}
       break}
-    case '/api/screen':data={latest:{account:a,ts:'11-30 15:05',candidates:[base,second].map((r,i)=>({...r,rank:i+1,score:7}))}};break
+    case '/api/screen':data={latest:{account:a,screen_id:27,ts_epoch:screenTs,ts:'11-30 15:05',candidates:[second,base,{symbol:'FIX-C',name:'模拟样本丙'}].map((r,i)=>({...r,rank:i+1,score:7}))}};break
     case '/api/committee':
       if(posted) reads++
       data=a==='paper'?[...(posted?[latest()]:[]),base,second]:[];break
@@ -95,6 +120,8 @@ try{
   assert.equal(result,'pass')
   assert.deepEqual(requests.filter(([m])=>m!=='GET'),[['POST','/api/committee/retry']])
   assert.equal(usageReads,3)
+  for(const a of ['paper','live'])assert(requests.some(([m,p])=>m==='GET' && p==='/api/recovery/status?account='+a))
+  console.log('PASS: latest-only failure counts / filtering / retained retry row; recovery window and server-provided time are account-scoped. No automatic POST.')
   console.log('PASS: global metering missing → read error → partial token data → model grouping. 3 read-only GETs.')
   console.log('PASS: dashboard → candidates → cancel/confirm one retry → same row + polled approval → history → live empty state → live account holdings. Writes: 1 fixture POST.')
 }finally{

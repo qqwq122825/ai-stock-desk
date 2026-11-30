@@ -31,7 +31,7 @@ test('最近选股用 latest.account，不用正在选股的进程账户；历�
 })
 test('空数据与读取错误分开，认证错误提示不回显密钥',async()=>{
   const {api}=fixture(path=>reply(path.startsWith('/api/screen')?{latest:null}:[]))
-  assert.deepEqual(await api.read('screen','paper'),{latest:null,reviews:[]})
+  const empty=await api.read('screen','paper'); assert.equal(empty.latest,null);assert.deepEqual(empty.reviews,[]);assert.equal(empty.recovery.state,'unavailable')
   for(const [res,re] of [[reply({login:true},401),/重新登录/],[reply({error:'token SECRET'},401),/接口认证失败/],[reply(null,503),/503/],[reply({}),/列表/]]){
     const {api:a}=fixture(()=>res);await assert.rejects(a.read('reviews','paper'),re)
   }

@@ -16,13 +16,34 @@ onMounted(()=>{sync();window.addEventListener('hashchange',sync)})
 onBeforeUnmount(()=>window.removeEventListener('hashchange',sync))
 </script>
 <template>
-  <header class="mast"><div class="mast-inner"><div class="brand"><span class="mark" aria-hidden="true">研</span>股票研究台</div><div class="mast-badges"><span class="mode">服务器工作区</span><a class="legacy" href="/" @click="oldPage">打开原版 ↗</a></div></div></header>
-  <main class="live-desk">
-    <div class="live-top"><div><p class="eyebrow">股票研究台 <span>/</span> {{here.page==='usage'?'整套服务':here.account==='paper'?'模拟账户':'实盘账户'}}</p><h1>{{meta[1]}}</h1><p class="intro">{{meta[2]}}</p></div>
-    <nav v-if="here.page!=='usage'" class="account-switch" aria-label="选择账户"><a v-for="[k,label] of [['paper','模拟盘'],['live','实盘 · 只读']]" :key="k" :href="'#'+k+'/'+here.page" :aria-current="here.account===k?'true':null">{{label}}</a></nav></div>
-    <nav class="live-nav" aria-label="研究台导航"><a v-for="[id,label] of pages" :key="id" :href="'#'+here.account+'/'+id" :aria-current="here.page===id?'page':null">{{label}}</a></nav>
-    <LiveUsage v-if="here.page==='usage'"/>
-    <LiveWorkspace v-else :key="here.account+'/'+here.page" :page="here.page" :account="here.account"/>
-    <footer><span>数据来自当前服务器 · {{here.page==='usage'?'仅查用量，不调用模型':here.account==='paper'?'虚拟资金，不执行下单操作':'仅展示实盘记录，本页不能下单或发起审核'}}</span><a class="link" href="/" @click="oldPage">原版工具与设置 ↗</a></footer>
-  </main>
+  <div class="live-shell" :data-page="here.page" :data-surface="here.page==='usage'?'service':here.account">
+    <header class="desk-head">
+      <div class="desk-bar">
+        <div class="desk-brand">
+          <span class="desk-mark" aria-hidden="true">🛰️</span>
+          <div><b>AI 驾驶舱</b><small>{{here.page==='usage'?'服务总览 · 只读':here.account==='paper'?'模拟盘 · 虚拟资金':'实盘记录 · 只读'}}</small></div>
+        </div>
+        <nav class="live-nav" aria-label="研究台导航">
+          <a v-for="[id,label] of pages" :key="id" :href="'#'+here.account+'/'+id" :aria-current="here.page===id?'page':null">{{label}}</a>
+        </nav>
+        <div class="desk-controls">
+          <nav v-if="here.page!=='usage'" class="account-switch" aria-label="选择账户">
+            <a v-for="[k,label] of [['paper','模拟盘'],['live','实盘 · 只读']]" :key="k" :href="'#'+k+'/'+here.page" :aria-current="here.account===k?'true':null"><i :class="'account-icon icon-'+k" aria-hidden="true"></i>{{label}}</a>
+          </nav>
+          <span v-else class="desk-tag">全服务统计</span>
+          <a class="desk-tool" href="/" @click="oldPage"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5h14M3 10h14M3 15h14"/><path d="M7 3v4m6 1v4m-5 1v4"/></svg>原版工具</a>
+        </div>
+      </div>
+    </header>
+    <main class="live-desk">
+      <h1 v-if="here.page==='home'" class="sr-only">驾驶舱</h1>
+      <div v-else class="desk-heading">
+        <p class="desk-kicker">股票研究台 <span>/</span> {{here.page==='usage'?'整套服务':here.account==='paper'?'模拟账户':'实盘只读'}}</p>
+        <h1>{{meta[1]}}</h1><p class="desk-intro">{{meta[2]}}</p>
+      </div>
+      <LiveUsage v-if="here.page==='usage'"/>
+      <LiveWorkspace v-else :key="here.account+'/'+here.page" :page="here.page" :account="here.account"/>
+      <footer><span>数据来自当前服务器 · {{here.page==='usage'?'仅查用量，不调用模型':here.account==='paper'?'虚拟资金，本页不执行下单操作':'仅展示实盘记录，本页不能下单或发起审核'}}</span><a class="link" href="/" @click="oldPage">返回原版 ↗</a></footer>
+    </main>
+  </div>
 </template>

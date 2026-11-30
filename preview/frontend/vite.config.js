@@ -5,7 +5,10 @@ import vue from '@vitejs/plugin-vue'
 export default defineConfig(({mode}) => {
   const desk = mode === 'desk'
   return {
-    plugins: [vue()],
+    plugins: [vue(), desk && {name:'cockpit-document', transformIndexHtml(html){
+      return html.replace('<html lang="zh-CN">','<html lang="zh-CN" class="cockpit-document">')
+        .replace('content="#17394b"','content="#070d1c"')
+    }}],
     base: desk ? '/v2/' : './',
     build: desk ? {
       outDir: '../../web/v2',

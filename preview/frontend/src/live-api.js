@@ -59,11 +59,21 @@ export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return
   const reviews=async(a,s)=>list(await request('/api/committee'+q(a),s))
     .filter(x=>x && accountOf(x)===a && validId(x.id) && x.symbol)
     .sort((l,r)=>r.id-l.id)
-  const balance=async(a,s)=>{
+  const recovery=async(a,s)=>{
+    // A missing optional status must not hide candidates, and must never imply a scheduled retry.
+    const fallback={state:'unavailable',label:'未能取得服务器恢复计划，无法确认是否已安排自动重试。',next_check_at:null,interval_sec:600,pending_symbols:[]}
+    try {
+      const x=await request('/api/recovery/status'+q(a),s)
+      return x && x.account===a && typeof x.label==='string' && typeof x.state==='string' ? x : fallback
+    } catch(e) {if(s?.aborted) throw e; return fallback}
+  }
+  const overview=async(a,s)=>{
     checkAccount(a)
-    const x=(await request('/api/overview',s)).accounts?.[a]
+    const result=await request('/api/overview',s)
+    const x=result.accounts?.[a]
     if(!x || x.account!==a) throw new Error('账户快照不匹配，未展示。')
-    return {...x,positions:list(x.positions)}
+    const indexes=Array.isArray(result.indexes) ? result.indexes.filter(i=>i && typeof i.name==='string' && i.name.trim()) : []
+    return {snapshot:{...x,positions:list(x.positions)}, indexes}
   }
   return {
     reviews,
@@ -71,19 +81,22 @@ export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return
     async read(page,a,s){
       checkAccount(a)
       if(page==='home'){
-        const [system,auto,snapshot]=await Promise.all([request('/api/status',s),request('/api/autopilot'+q(a),s),balance(a,s)])
+        const [system,auto,{snapshot,indexes}]=await Promise.all([request('/api/status',s),request('/api/autopilot'+q(a),s),overview(a,s)])
         if(!system?.now || !auto?.today || !Array.isArray(auto.steps)) throw new Error('系统状态不完整。')
-        return {system,auto,snapshot}
+        return {system,auto,snapshot,indexes}
       }
       if(page==='holdings'){
-        const [snapshot,trades]=await Promise.all([balance(a,s),request('/api/trades'+q(a),s)])
+        const [{snapshot},trades]=await Promise.all([overview(a,s),request('/api/trades'+q(a),s)])
         return {snapshot,trades:list(trades).filter(t=>t?.account===a)}
       }
-      if(page==='reviews') return {reviews:await reviews(a,s)}
+      if(page==='reviews'){
+        const [rs,plan]=await Promise.all([reviews(a,s),recovery(a,s)])
+        return {reviews:rs,recovery:plan}
+      }
       if(page==='screen'){
-        const [screen,rs]=await Promise.all([request('/api/screen'+q(a),s),reviews(a,s)])
+        const [screen,rs,plan]=await Promise.all([request('/api/screen'+q(a),s),reviews(a,s),recovery(a,s)])
         if(!Object.hasOwn(screen,'latest') || (screen.latest && (screen.latest.account!==a || !Array.isArray(screen.latest.candidates)))) throw new Error('候选池数据不完整或账户不匹配。')
-        return {latest:screen.latest,reviews:rs}
+        return {latest:screen.latest,reviews:rs,recovery:plan}
       }
       throw new Error('未知页面')
     },

@@ -1,0 +1,38 @@
+<script setup>
+import {computed} from 'vue'
+const props=defineProps({counts:{type:Object,required:true},total:{type:Number,required:true},filterFailed:Boolean,kept:{type:Number,default:0},recovery:{type:Object,default:null},page:String,stale:Boolean})
+defineEmits(['toggle'])
+const stages=computed(()=>[
+  ['error','审核出错','#ff7687'],['active','进行中','#59d4ef'],['approved','已通过','#4fd9a7'],['wait','等条件','#f3c57e'],['rejected','未通过','#96a8cb'],
+  ...(props.page==='screen'?[['unseen','未见审核','#6c83a6']]:[]),...(props.counts.other?[['other','其他状态','#bca4f4']]:[]),
+])
+const nextCheck=computed(()=>{
+  const ts=props.recovery?.next_check_at
+  if(props.stale || typeof ts!=='number' || !Number.isFinite(ts) || ts<=0) return ''
+  const d=new Date(ts*1000)
+  if(!Number.isFinite(+d) || +d<=Date.now()) return ''
+  return new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23',timeZone:'Asia/Shanghai'}).format(d)
+})
+</script>
+<template>
+  <section class="rv-summary" aria-label="审核进度与故障恢复">
+    <header class="rv-heading"><div><span class="rv-rail" aria-hidden="true"></span><h3>审核进度</h3><span class="rv-scope">{{page==='screen'?'本批候选':'近期股票'}} · {{total}} 只</span></div>
+      <button v-if="total || filterFailed" class="rv-filter" type="button" :aria-pressed="filterFailed" @click="$emit('toggle')">{{filterFailed?'显示全部':'只看失败'}}</button>
+    </header>
+    <div v-if="total" class="rv-bar" aria-hidden="true"><i v-for="[id,,color] in stages.filter(([s])=>counts[s]>0)" :key="id" :style="{flexGrow:counts[id],backgroundColor:color}"></i></div>
+    <ul class="rv-metrics"><li v-for="[id,label] in stages" :key="id" :class="{'rv-errors':id==='error' && counts.error}">
+      {{label}} <b>{{counts[id]}}</b></li></ul>
+    <p class="rv-status"><b>收盘故障恢复</b><span>{{recovery?.label || '暂未取得服务器恢复状态'}}</span>
+      <span v-if="nextCheck">服务器计划检查 {{nextCheck}}（北京时间）</span>
+    </p>
+    <p class="rv-note">恢复计划仅针对当天收盘任务，不代表重跑所有历史错误。{{stale?'当前为上次读取的统计。':''}}{{page==='screen'?'审核状态匹配当前账户最近 50 场；未见记录不等于从未审核。':'按每只股票最近一次会议计数；正常否决和等待条件不是故障。'}}<span v-if="filterFailed && kept"> · 本次重试的 {{kept}} 行保留在此，方便查看进度。</span></p>
+  </section>
+</template>
+<style scoped>
+.rv-summary{margin:12px clamp(12px,2.1vw,22px) 18px;padding:13px 15px 11px;border:1px solid #294866;border-radius:10px;background:linear-gradient(100deg,#102239,#101b33);color:#d5e3f7}
+.rv-heading,.rv-heading>div,.rv-metrics,.rv-status{display:flex;align-items:center;flex-wrap:wrap}.rv-heading{justify-content:space-between;gap:8px}.rv-heading>div{gap:8px}.rv-heading h3{margin:0;font-size:15px;letter-spacing:.06em;color:#dbf7fc}.rv-rail{width:3px;height:14px;background:#49d4e6;border-radius:2px}
+.rv-scope,.rv-note{color:#a6b9d3;font-size:12px}.rv-filter{cursor:pointer;padding:4px 9px;border:1px solid #46617e;border-radius:6px;background:#152a43;color:#cddff2;font-size:12px;font-weight:600;line-height:1.4}.rv-filter[aria-pressed=true]{border-color:#bd7682;color:#ffd5db;background:#3b2635}.rv-filter:focus-visible{outline:2px solid #73eaff;outline-offset:2px}
+.rv-bar{display:flex;gap:2px;height:3px;margin-top:12px;overflow:hidden;border-radius:2px}.rv-bar i{min-width:1px}.rv-metrics{gap:6px 14px;margin:9px 0 0;padding:0;list-style:none}.rv-metrics li{color:#adbfda;font-size:12px;white-space:nowrap}.rv-metrics b{margin-left:2px;font:650 14px ui-monospace,Menlo,monospace;color:#e0edff}.rv-metrics .rv-errors,.rv-metrics .rv-errors b{color:#ff94a3}
+.rv-status{gap:3px 9px;margin:10px 0 0;padding-top:9px;border-top:1px solid #263c55;color:#c4d6ee;font-size:12px;line-height:1.55}.rv-status b{color:#8dd5df;white-space:nowrap}.rv-note{margin:4px 0 0;font-size:11px;line-height:1.6}
+@media(max-width:480px){.rv-summary{padding:10px}.rv-metrics{gap:5px 10px}.rv-note{font-size:11px}}
+</style>

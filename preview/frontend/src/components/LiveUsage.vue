@@ -1,6 +1,7 @@
 <script setup>
 import {computed,onMounted,onBeforeUnmount,ref} from 'vue'
 import {liveApi} from '../live-api.js'
+import {startReadRecovery} from '../read-recovery.js'
 import {tokenFields} from '../usage.js'
 import {createReadResource} from '../resource.js'
 const {value,loading,error,load,cancel}=createReadResource(), grouping=ref('sources')
@@ -9,13 +10,14 @@ const sources={decision:'盘中决策',wechat:'微信机器人',connection_test:
 const display=s=>grouping.value==='sources'?(sources[s] || (s.startsWith('committee:')?'委员会 · '+s.slice(10):s)):s
 const n=x=>x===null?'未知':new Intl.NumberFormat('zh-CN').format(x)
 function refresh(){return load(s=>liveApi.usage(s))}
-onMounted(refresh);onBeforeUnmount(cancel)
+let stopRead
+onMounted(()=>{refresh();stopRead=startReadRecovery({refresh,eligible:()=>!loading.value && !!error.value})});onBeforeUnmount(()=>{stopRead?.();cancel()})
 </script>
 <template>
   <section class="panel" aria-labelledby="usage-title">
     <div class="panel-head"><div><h2 id="usage-title">近 24 小时调用</h2><small>仅统计用量功能启用后的记录。金额以供应商账单为准。</small></div>
       <button type="button" class="reload" :disabled="loading" @click="refresh">{{loading?'读取中…':'刷新用量'}}</button></div>
-    <p v-if="error" class="notice error" role="alert">{{error}} {{value?'以下保留上次读取的结果。':''}} <a v-if="error.includes('登录已过期')" href="/login?next=v2">重新登录</a></p>
+    <p v-if="error" class="notice error" role="alert">{{error}} 页面可见时每 10 分钟重新读取，不调用模型。 {{value?'以下保留上次读取的结果。':''}} <a v-if="error.includes('登录已过期')" href="/login?next=v2">重新登录</a></p>
     <p v-if="loading && !value" class="notice" role="status">正在读取用量账本…</p>
     <p v-if="value && !value.available" class="notice">尚无用量账本。未记录不代表没有发生调用，历史用量和费用未知。</p>
     <template v-if="value?.available">
