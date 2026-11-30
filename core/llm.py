@@ -25,7 +25,7 @@ _last_call = {"ts": 0}
 _test_lock = threading.Lock()
 
 
-def test_connection():
+def test_connection(*, committee_only=False):
     """只验证已保存的模型凭据，不构造行情上下文、不生成或执行交易决策。"""
     if not _test_lock.acquire(blocking=False):
         return {"ok": False, "message": "已有连接测试在运行，请稍后再试", "results": []}
@@ -47,7 +47,9 @@ def test_connection():
 
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         results = []
-        for model in dict.fromkeys([cfg.get("llm_model"), cfg.get("committee_model") or cfg.get("llm_model")]):
+        committee_model = cfg.get("committee_model") or cfg.get("llm_model")
+        models = [committee_model] if committee_only else [cfg.get("llm_model"), committee_model]
+        for model in dict.fromkeys(models):
             started = time.monotonic()
             result = {"model": llm_usage.model_label(model, cfg.get("llm_api_key")), "ok": False, "code": None}
             usage = None
@@ -82,7 +84,7 @@ def test_connection():
                           duration_ms=result["ms"], usage=usage)
             results.append(result)
         ok = all(r["ok"] for r in results)
-        return {"ok": ok, "message": "全部模型已接通（仅连接测试，未执行交易）" if ok else "连接测试未全部通过，请查看各模型结果",
+        return {"ok": ok, "message": ("委员会模型已接通" if committee_only else "全部模型已接通（仅连接测试，未执行交易）") if ok else "连接测试未全部通过，请查看各模型结果",
                 "tested_at": market.now().strftime("%Y-%m-%d %H:%M:%S"), "results": results}
     finally:
         _test_lock.release()

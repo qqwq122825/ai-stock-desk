@@ -192,7 +192,8 @@ class TestCloseRecoveryScheduler(unittest.TestCase):
         self.now = self.now.replace(hour=16, minute=49)
         self.poll()
 
-        def probe():
+        def probe(*, committee_only):
+            self.assertTrue(committee_only)
             self.now = self.now.replace(hour=17, minute=0)
             return {"ok": True, "results": []}
 

@@ -4,15 +4,16 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 
-from . import daily, llm, market, notify
+from . import config, daily, llm, market, notify
 from .config import DATA_DIR, load_config
 
 log = logging.getLogger("close_job")
 RETRY_SECONDS = 600
 MAX_ATTEMPTS = 3                    # 初次 + 最多两次实际恢复
-MAX_PROBES = 6                      # 每次最多两个32-token短连接测试
+MAX_PROBES = 6                      # 每次只探测一个委员会模型，最多32输出token
 _lock = threading.Lock()
 
 
@@ -65,6 +66,87 @@ def _errors(result):
         str(e) for x in rows for e in x.get("errors", [])]
 
 
+def _plan_authorized(st, cfg):
+    permitted = cfg["ai"].get("accounts") or []
+    plan = (st or {}).get("checkpoint", {}).get("account_order")
+    return any(a in permitted and (plan is None or a in plan) for a in ("paper", "live"))
+
+
+def recovery_status(monitor, account):
+    """Snapshot only: no timer, quotes, model/SQL call, retries or notification on GET."""
+    if account not in ("paper", "live"):
+        raise ValueError("账户必须为 paper 或 live")
+    now = market.now()
+    day = now.strftime("%Y%m%d")
+    alive = bool(monitor and monitor.is_alive() and not monitor.stop_flag.is_set())
+    out = dict(account=account, day=day, interval_sec=RETRY_SECONDS, window="15:05–17:00",
+               next_check_at=None, attempts=0, max_attempts=MAX_ATTEMPTS, probes=0,
+               max_probes=MAX_PROBES, screen_id=None, pending_symbols=[], monitor_running=alive)
+    def show(state, label):
+        return dict(out, state=state, label=label)
+
+    try:
+        st = read_state(day)
+        if st:
+            cp = st["checkpoint"]
+            order = cp.get("account_order", [])
+            accounts = cp.get("accounts", {})
+            if not isinstance(order, list) or not isinstance(accounts, dict):
+                raise ValueError("invalid checkpoint")
+            if order and account not in order:
+                return show("not_in_batch", "本账户不在本次收盘批次内；历史错误不会自动入队。")
+            part = accounts.get(account, {})
+            picked, results = part.get("picked", []), part.get("results", {})
+            sid = (part.get("screen") or {}).get("screen_id")
+            out["screen_id"] = sid if type(sid) is int and sid > 0 else None
+            if not isinstance(picked, list) or not isinstance(results, dict):
+                raise ValueError("invalid account checkpoint")
+            out.update(attempts=st["attempts"], probes=st["probes"],
+                       pending_symbols=list(dict.fromkeys(x["symbol"] for x in picked
+                           if isinstance(x, dict) and isinstance(x.get("symbol"), str)
+                           and re.fullmatch(r"(?:sh|sz|bj)[0-9]{6}", x["symbol"]) and x["symbol"] not in results)))
+            if st["status"] == "done" or part.get("complete") is True:
+                return show("done", "本轮收盘任务已结束，不会重新提交历史错误。")
+        else:
+            try:
+                with open(os.path.join(DATA_DIR, "daily_close.done"), encoding="utf-8") as f:
+                    if f.read().strip() == day:
+                        return show("legacy", "仅有旧版执行标记，无法确认每票结果；不会自动重复审核。")
+            except FileNotFoundError:
+                pass
+        if st and st["status"] == "exhausted":
+            return show("exhausted", "本轮自动恢复已停止，没有下一次探测。")
+        if not os.path.isfile(config.CONFIG_PATH):
+            return show("unknown", "没有可核验的服务器配置，未显示下次探测。")
+        cfg = load_config()
+        ai = cfg["ai"]
+        if account not in ai.get("accounts", []):
+            return show("paused", "本账户未授权自动审核。")
+        if not cfg["screener"].get("auto_daily", True) or not ai.get("llm_enabled") or not ai.get("llm_api_key"):
+            return show("paused", "自动选股或模型未启用，未安排自动探测。")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+        return show("unknown", "无法核验本日配置或收盘检查点，未显示下次探测。")
+    if not alive:
+        return show("paused", "监控线程未运行，未安排自动探测。")
+    # An in-flight batch may finish after 17:00. A persisted 'running' on its own
+    # is not proof of a worker (e.g. after restart). Never fetch prices on this read.
+    if busy():
+        return show("running", "收盘批次正在执行，只处理本轮任务，不代表正在重试每只历史出错股票。")
+    if st and (st["attempts"] >= MAX_ATTEMPTS or st["probes"] >= MAX_PROBES):
+        return show("exhausted", "本轮自动恢复次数已用完，没有下一次探测。")
+    if (now.weekday() >= 5 or market._day_cache.get(day) is False
+            or not 1505 <= now.hour * 100 + now.minute < 1700):
+        return show("outside_window", "当前不在交易日收盘恢复窗口；没有针对历史错误的探测排程。")
+    if not st or not st["attempts"]:
+        return show("idle", "本日尚无需要恢复的收盘检查点，历史手动审核不会自动入队。")
+    if st["next_retry"] >= now.replace(hour=17, minute=0, second=0, microsecond=0).timestamp():
+        return show("outside_window", "下次间隔已超过本日截止时间，不再安排新探测。")
+    if st["next_retry"] <= now.timestamp():
+        return show("due", "已到本轮最早探测时间，等待监控线程检查；尚不代表模型恢复。")
+    out["next_check_at"] = st["next_retry"]
+    return show("waiting", "等待本轮恢复：先短测委员会模型，成功才继续未完成项。")
+
+
 def poll(monitor, now, cfg):
     """只由 monitor 调度；不会调用交易决策或绕过既有委员会门禁。"""
     if not cfg["screener"].get("auto_daily", True) or not _window(now):
@@ -75,7 +157,7 @@ def poll(monitor, now, cfg):
         if st and (st["status"] in ("done", "exhausted") or now.timestamp() < st["next_retry"]):
             monitor.status["daily"] = st.get("message", "等待收盘恢复重试")
             return
-        if not cfg["ai"].get("accounts") or (st and st["attempts"] and not llm.enabled()):
+        if not _plan_authorized(st, cfg) or (st and st["attempts"] and not llm.enabled()):
             monitor.status["daily"] = "收盘恢复暂停：未授权账户或内置模型已关闭"
             return
         if st is None:
@@ -140,7 +222,7 @@ def _run(monitor, now):
         monitor.status["daily"] = st.get("message", "等待收盘恢复重试")
         return
     cfg = load_config()
-    if not cfg["screener"].get("auto_daily", True) or not cfg["ai"].get("accounts"):
+    if not cfg["screener"].get("auto_daily", True) or not _plan_authorized(st, cfg):
         monitor.status["daily"] = "收盘流程暂停：未开启自动选股或未授权 AI 账户"
         return
     if st["attempts"] >= MAX_ATTEMPTS or st["probes"] >= MAX_PROBES:
@@ -153,6 +235,18 @@ def _run(monitor, now):
     def save():
         _save(st)
 
+    def stop_recovery(message):
+        # Persist terminal state before the single notification; later polls/restarts do not resend.
+        st.update(status="exhausted", next_retry=0, message=message)
+        save()
+        monitor.status["daily"] = message
+        notify.send("收盘自动恢复已停止", message, kind="system")
+
+    def next_within_window(current, next_ts):
+        cutoff = current.replace(hour=17, minute=0, second=0, microsecond=0)
+        return current.strftime("%Y%m%d") == day and next_ts < cutoff.timestamp()
+
+
     if st["attempts"]:
         if not llm.enabled():
             monitor.status["daily"] = "收盘恢复暂停：内置模型已关闭或未配置"
@@ -161,16 +255,25 @@ def _run(monitor, now):
                   next_retry=now.timestamp() + RETRY_SECONDS,
                   message="等待恢复：先短测试模型连接，未重跑委员会")
         save()                         # 请求之前计数，重启不能绕过限额
-        probe = llm.test_connection()
+        probe = llm.test_connection(committee_only=True)
         if not probe.get("ok"):
+            if st["probes"] >= MAX_PROBES:
+                stop_recovery("失败：委员会模型探测已达上限，未完成项保留，不再自动调用。")
+                return
+            current = market.now()
+            if not _window(current) or not next_within_window(current, st["next_retry"]):
+                stop_recovery("失败：本日探测窗口已结束或下次探测将超时，未完成项保留。")
+                return
             monitor.status["daily"] = st["message"] = "恢复探测未通过：10分钟后再试，17:00后不再自动发起"
             save()
             return
         # 短探测期间也可能关开关/跨过截止时间。
         cfg = load_config()
         current = market.now()
-        if (current.strftime("%Y%m%d") != day or not _window(current)
-                or not cfg["screener"].get("auto_daily", True) or not llm.enabled()):
+        if current.strftime("%Y%m%d") != day or not _window(current):
+            stop_recovery("探测结束时已超过当日窗口，不启动审核，未完成项保留。")
+            return
+        if (not cfg["screener"].get("auto_daily", True) or not _plan_authorized(st, cfg) or not llm.enabled()):
             return
     st.update(status="running", attempts=st["attempts"] + 1,
               next_retry=now.timestamp() + RETRY_SECONDS, message="运行中：收盘流程（断点恢复）")
@@ -187,6 +290,8 @@ def _run(monitor, now):
                   message="失败：收盘流程未完成；10分钟后短探测再恢复，17:00截止")
         if st["attempts"] >= MAX_ATTEMPTS:
             st.update(status="exhausted", message="失败：收盘恢复已达次数上限，需人工检查；未标记完成")
+        elif not next_within_window(market.now(), st["next_retry"]):
+            st.update(status="exhausted", next_retry=0, message="失败：下次恢复超过当日窗口，未完成项保留，不再自动调用")
         save()
         monitor.status["daily"] = st["message"]
         notify.send("收盘流程未完成", st["message"] + "。已完成的审核保留，不重复付费审核。", kind="system")

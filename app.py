@@ -447,6 +447,12 @@ def api_screen(q, body):
     return screener.start_async("网页", body.get("account", "paper"))
 
 
+@route("GET", "/api/recovery/status")
+def api_recovery_status(q, body):
+    from core import close_job
+    return close_job.recovery_status(MONITOR, q.get("account", "paper"))
+
+
 @route("GET", "/api/autopilot")
 def api_autopilot(q, body):
     from core import autopilot
