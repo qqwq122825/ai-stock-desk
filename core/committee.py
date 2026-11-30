@@ -372,9 +372,37 @@ def _core(d):
 
 
 _running = {}      # (account, symbol) -> (thread, run_id)
+_running_lock = threading.RLock()
+
+
+def retry_run(run_id, account="paper"):
+    """手动重试失败会议；保留历史，同一旧记录重复点击复用较新会议，不下单。"""
+    if account not in ("paper", "live") or isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+        raise ValueError("无效的会议或账户")
+    with _running_lock:
+        old = db.one("SELECT * FROM committee_runs WHERE id=?", (run_id,))
+        if not old or (old.get("account") or "paper") != account:
+            raise ValueError("没有这个账户的会议")
+        if old["status"] != "error":
+            raise ValueError("只能重试出错的会议；已通过、未通过或运行中的会议不会重新提交")
+        latest = db.one("SELECT id,status FROM committee_runs WHERE symbol=? "
+                        "AND COALESCE(NULLIF(account,''),'paper')=? ORDER BY id DESC LIMIT 1",
+                        (old["symbol"], account))
+        if latest and latest["id"] != run_id:
+            return {"started": False, "run_id": latest["id"], "status": latest["status"]}
+        result = run_async(old["symbol"], account, old.get("intent") or "open",
+                           trigger="网页重试#%d" % run_id)
+        current = db.one("SELECT status FROM committee_runs WHERE id=?", (result["run_id"],))
+        return dict(result, status=current["status"] if current else "running")
 
 
 def run_async(sym, account="paper", intent="open", trigger="auto", then_execute=None):
+    # ThreadingHTTPServer 可同时收到重复点击；检查、创建、登记、启动必须串行。
+    with _running_lock:
+        return _run_async_locked(sym, account, intent, trigger, then_execute)
+
+
+def _run_async_locked(sym, account="paper", intent="open", trigger="auto", then_execute=None):
     """后台跑内置委员会，立刻返回 {"started": bool, "run_id": int}。
     同一只股票已在开会时不重复开，返回进行中的会议号。then_execute=dict(决策动作) 时，通过后自动执行。"""
     sym = market.normalize(sym)
@@ -404,9 +432,22 @@ def run_async(sym, account="paper", intent="open", trigger="auto", then_execute=
                             account=account)
         except Exception as e:
             log.error("委员会失败 %s: %s", sym, e)
+            PROGRESS.pop(rid, None)
+            # 前置配置错误也可能发生在 run_builtin 的 try 之前；不能遗留 running。
+            # 通知失败则保留已经形成的通过/否决结果。
+            db.run("UPDATE committee_runs SET status='error',error=?,finished_at=? "
+                   "WHERE id=? AND status='running'",
+                   ("审核执行失败，请检查模型连接和运行日志后重试", time.time(), rid))
     t = threading.Thread(target=_go, daemon=True, name="committee-%d" % rid)
     _running[(account, sym)] = (t, rid)
-    t.start()
+    try:
+        t.start()
+    except Exception:
+        _running.pop((account, sym), None)
+        PROGRESS.pop(rid, None)
+        db.run("UPDATE committee_runs SET status='error',error=?,finished_at=? WHERE id=?",
+               ("审核线程启动失败，请稍后重试", time.time(), rid))
+        raise
     return {"started": True, "run_id": rid}
 
 

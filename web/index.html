@@ -675,6 +675,16 @@ function emotionCard(g){if(!g||g.error)return `<div class="card"><h3>情绪周�
    <div><small>炸板率</small><span class="num">${g.zb_rate}%</span></div><div><small>最高连板</small><span class="num">${g.max_lb}</span></div>
    <div><small>昨日涨停今天</small><span class="num ${pc(g.yzt_avg_pct||0)}">${g.yzt_avg_pct==null?'--':sg(g.yzt_avg_pct)+'%'}</span></div></div>
   <div style="margin-top:10px">${(g.themes||[]).map(t=>`<span class="tag" style="margin:2px">🔥${esc(t.name)} ${t.zt}家${t.max_lb>1?' · '+t.max_lb+'连板':''} <small class="mute">${t.leaders.map(x=>esc(x.name)).join('、')}</small></span>`).join('')}</div></div>`}
+function committeeAction(symbol,run){
+  if(run&&run.status==='error')return `<button class="sm" onclick="toCommittee('${symbol}',this,${Number(run.id)})">重试审核</button>`;
+  if(run&&run.status==='running')return `<button class="sm" onclick="viewCommittee(${Number(run.id)})">查看进度</button>`;
+  return `<button class="sm" onclick="toCommittee('${symbol}',this)">${ACCT==='paper'?'加急审核':'送委员会'}</button>`;
+}
+function viewCommittee(id){
+  CUR_RUN=id;RUN_SIG='';LIST_SIG='';
+  if(page==='committee')pageCommittee(true).catch(e=>toast('❌ '+esc(e.message||'加载失败')));
+  else go('committee');
+}
 async function pageScreen(first){
   const epoch=viewEpoch;
   const [s,runs,ov]=await Promise.all([api('/api/screen?account='+ACCT),api('/api/committee?account='+ACCT).catch(()=>[]),api('/api/overview').catch(()=>null)]);
@@ -690,10 +700,10 @@ async function pageScreen(first){
    :'全A+ETF → 交易权限/ST/停牌/次新/成交额/一手买得起 → 日K打分（趋势/位置/动量/量能/板块/波动/追高惩罚）→ 前40补充5日主力资金和公告风险 → Top20'}</small></div>
    <div id="sbox">${screenBox(s,L)}</div></div></div>
   <div id="emo" style="margin-bottom:14px"></div>
-  <div class="card"><h3>${ACCT=='paper'?'🎯 AI 候选池':'◆ 实盘候选池'} <span class="mute r">${L?'选于 '+L.ts+' · ':''}右侧是每只股票走到了哪一步</span></h3><div class="scroll"><table><tr><th>#</th><th>股票</th><th>行业</th><th class="n">得分</th><th class="n">现价</th><th class="n">涨幅</th><th>打分理由</th><th>进度</th><th></th></tr>
+  <div class="card"><h3>${ACCT=='paper'?'🎯 AI 候选池':'◆ 实盘候选池'} <span class="mute r">${L?'选于 '+L.ts+' · ':''}右侧是每只股票走到了哪一步</span></h3><div class="mute">出错项可点「重试审核」，提交后查看新会议进度；保留原记录，只重新审核、不直接下单，会产生模型用量。</div><div class="scroll"><table><tr><th>#</th><th>股票</th><th>行业</th><th class="n">得分</th><th class="n">现价</th><th class="n">涨幅</th><th>打分理由</th><th>进度</th><th></th></tr>
   ${L?L.candidates.map(c=>`<tr><td>${c.rank}</td><td><a href="javascript:openStock('${c.symbol}')">${esc(c.name)}</a> <small class="mute">${c.symbol}</small></td><td>${esc(c.industry)}</td>
    <td class="n acc">${f2(c.score,1)}</td><td class="n">${f2(c.price,2)}</td><td class="n ${pc(c.pct)}">${sg(c.pct)}%</td><td style="white-space:normal;min-width:320px"><small>${(c.reasons||[]).map(esc).join('、')}</small></td>
-   <td>${prog(c)}</td><td><button class="sm" onclick="toCommittee('${c.symbol}',this)">${ACCT=='paper'?'加急审核':'送委员会'}</button> <button class="sm" onclick="quickWatch('${c.symbol}')">+自选</button></td></tr>`).join('')
+   <td>${prog(c)}</td><td>${committeeAction(c.symbol,last[c.symbol])} <button class="sm" onclick="quickWatch('${c.symbol}')">+自选</button></td></tr>`).join('')
    :`<tr><td colspan=9 class="empty">${ACCT=='paper'?'还没有选股结果，点"立即选股"':'实盘还没选过股。先在「持仓对账」录入资金，再点"立即选股"'}</td></tr>`}</table></div></div>`;
   // 大盘状态单独加载，接口慢也不挡住页面
   loadRegime(epoch);
@@ -729,16 +739,21 @@ async function runScreen(btn){if(btn){btn.disabled=true;btn.textContent='启动�
   if(!s.started_now&&s.account!=ACCT)toast((s.account=='live'?'实盘':'模拟盘')+'正在选股，等它完成后再点');
   const b=$('#sbox');if(b)b.innerHTML=screenBox(s,null);pollScreen()}
 async function quickWatch(s){const r=await post('/api/watchlist',{symbol:s,note:'选股候选'});toast('已加入自选 '+r.name)}
-async function toCommittee(s,btn){
+async function toCommittee(s,btn,retryRunId=null){
+  if(btn&&btn.disabled)return;
+  const account=ACCT,epoch=viewEpoch,label=btn?btn.textContent:'';
   if(btn){btn.disabled=true;btn.textContent='送审中…'}
   try{
-    const r=await post('/api/committee/run',{symbol:s,account:ACCT});
-    toast(r.started?`委员会 #${r.run_id} 已开会，约 1~3 分钟。<br>可以离开这个页面，结束后会推送微信。`:`这只股票正在开会（#${r.run_id}），带你去看进度`);
-    CUR_RUN=r.run_id;go('committee');
+    const r=retryRunId===null?await post('/api/committee/run',{symbol:s,account}):await post('/api/committee/retry',{run_id:retryRunId,account});
+    if(account!==ACCT||epoch!==viewEpoch)return;
+    toast(r.started?`已提交委员会 #${r.run_id}，正在打开进度；如再次失败，详情会显示原因并可重试。`
+      :(!r.status||r.status==='running')?`这只股票正在开会（#${r.run_id}），不重复提交，带你看进度`
+      :`已有较新的会议 #${r.run_id}，已打开实际结果；若仍出错，可对这条新记录重试。`);
+    viewCommittee(r.run_id);
   }catch(e){
-    if(btn){btn.disabled=false;btn.textContent='送委员会'}
+    if(account!==ACCT||epoch!==viewEpoch)return;
     if(!/登录/.test(e.message))toast('❌ '+esc(e.message||'失败')+'<br><small>没开内置大模型时，可让外部 AI 执行：python3 agent_cli.py committee start '+s+'</small>');
-  }}
+  }finally{if(btn){btn.disabled=false;btn.textContent=label}}}
 
 // ---------- 委员会 ----------
 const RN={technical:'技术',capital:'资金',news:'消息',fundamental:'基本面',sentiment:'情绪题材',bull:'多头',bear:'空头',research_manager:'研究主管',trader:'交易员',risk:'风控官',pm:'组合经理'};
@@ -789,7 +804,7 @@ async function showRun(id){const r=await api('/api/committee/'+id);const f=r.fin
    ${(f.invalidation||[]).length?'<div><small class="mute">失效条件：'+f.invalidation.map(x=>esc(x.desc||x.type)).join('；')+'</small></div>':''}
    ${(f.watch_points||[]).length?'<div><small class="acc">观察点：'+f.watch_points.map(esc).join('；')+'</small></div>':''}
    ${(f.gate_notes||[]).length?'<div class="up"><small>'+f.gate_notes.map(esc).join('；')+'</small></div>':''}</div>`
-   :(r.error?'<div class="order"><b class="up">会议出错：</b>'+esc(r.error)+'</div>':r.status=='running'?'<div id="cprog">'+runProgress(r)+'</div>'
+   :(r.status==='error'||r.error?'<div class="order"><b class="up">会议出错：</b>'+esc(r.error||'审核未完成')+(r.status==='error'?'<div style="margin-top:10px">'+committeeAction(r.symbol,r)+' <small class="mute">重新审核会产生模型用量；保留本次记录，不直接下单。</small></div>':'')+'</div>':r.status=='running'?'<div id="cprog">'+runProgress(r)+'</div>'
    :r.status=='external'?'<div class="mute">外部 AI 正在逐个角色提交意见…</div>':'')}
   ${r.opinions.filter(o=>o.role!='pm').map(op).join('')}`;
 }

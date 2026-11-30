@@ -511,6 +511,14 @@ def api_committee_run(q, body):
                                trigger="网页手动")
 
 
+@route("POST", "/api/committee/retry")
+def api_committee_retry(q, body):
+    from core import committee
+    if not llm.enabled():
+        raise ValueError("内置大模型未启用，请先在设置中启用并测试连接")
+    return committee.retry_run(body.get("run_id"), body.get("account", "paper"))
+
+
 @route("GET", "/api/plans")
 def api_plans(q, body):
     from core import plans
