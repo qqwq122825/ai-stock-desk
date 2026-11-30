@@ -284,11 +284,14 @@ class TestDailyCheckpointRecovery(Base):
                        "regime": {"state": "震荡", "position_cap": 0.5}}
         self.checkpoint = {}
         self.saved = []
+        fixture_now = datetime.datetime(2026, 11, 30, 15, 5, tzinfo=market.CN_TZ)
         self.patches = [patch.object(daily, "load_config", return_value=self.cfg),
                         patch.object(daily.llm, "enabled", return_value=True),
                         patch.object(daily.screener, "run", return_value=self.screen),
-                        patch.object(daily.market, "now", return_value=datetime.datetime(
-                            2026, 11, 30, 15, 5, tzinfo=market.CN_TZ))]
+                        patch.object(daily.market, "now", return_value=fixture_now),
+                        # Checkpoint epoch and market clock must refer to the same fixture day.
+                        patch.object(daily, "time", types.SimpleNamespace(time=fixture_now.timestamp,
+                                                                         sleep=daily.time.sleep))]
         self.mocks = [p.start() for p in self.patches]
         for p in self.patches:
             self.addCleanup(p.stop)
