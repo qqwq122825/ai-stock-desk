@@ -127,6 +127,8 @@ def market_regime(ttl=120):
             return hit[1]
     snap = snapshot_all()["stocks"]
     live = [s for s in snap if s["price"] > 0]
+    if not live:
+        raise ValueError("大盘快照没有有效行情")
     up = sum(1 for s in live if s["pct"] > 0)
     down = sum(1 for s in live if s["pct"] < 0)
     lu = sum(1 for s in live if s["pct"] >= market.limit_pct(s["symbol"], s["name"]) - 0.25)
@@ -137,6 +139,8 @@ def market_regime(ttl=120):
     try:
         kl = market.get_kline("sh000300", "day", 80)
         c = [b["c"] for b in kl]
+        if len(c) < 60 or not all(type(v) in (float, int) and 0 < v < float("inf") for v in c[-60:]):
+            raise ValueError("沪深300有效日K不足")
         idx = {"hs300": c[-1], "ma20": round(indicators.sma(c, 20), 2), "ma60": round(indicators.sma(c, 60), 2),
                "chg5d_pct": round((c[-1] / c[-6] - 1) * 100, 2)}
     except Exception as e:
@@ -179,10 +183,12 @@ def market_regime(ttl=120):
     elif amount < 8000:
         score -= 0.5; why.append("成交额%.0f亿 缩量" % amount)
     state = "强势" if score >= 2 else "震荡" if score >= 0 else "弱势" if score >= -2 else "冰点"
-    cap = load_config()["regime"]["caps"].get(state, 0.6)
+    cap = load_config()["regime"]["caps"][state]
     val = {"state": state, "score": score, "position_cap": cap, "reasons": why, "up": up, "down": down,
            "limit_up": lu, "limit_down": ld, "amount_yi": round(amount), "median_pct": round(med, 2),
            "index": idx, "global": glob, "as_of": market.now().strftime("%m-%d %H:%M")}
+    if not idx:
+        val.update(risk_error="沪深300指数行情缺失", position_cap=0)
     with _lock:
         _cache["regime"] = (time.time(), val)
     return val
@@ -373,16 +379,21 @@ def position_cap(account="paper"):
     """该账户新开仓的总仓位上限。
     波段：看大盘状态（config.regime.caps）。
     情绪短线：大盘状态上限和情绪周期上限（emotion.STAGE_CAPS）取更小的——只会比波段更严，不会更松。"""
+    def verified_cap(state, key, label):
+        cap = state.get("position_cap")
+        if (state.get("risk_error") or state.get("error") or not state.get(key)
+                or type(cap) not in (int, float) or not 0 <= cap <= 1):
+            raise ValueError("%s数据缺失或无效" % label)
+        return cap
+
     reg = market_regime()
-    out = {"style": account_style(account), "regime": reg["state"], "cap": reg["position_cap"]}
+    cap = verified_cap(reg, "state", "大盘择时")
+    out = {"style": account_style(account), "regime": reg["state"], "cap": cap}
     if out["style"] == "momentum":
         from . import emotion
         emo = emotion.sentiment()
-        if emo.get("error"):
-            out["emotion_error"] = emo["error"]          # 情绪数据拿不到时退回按大盘
-        else:
-            out["emotion"] = emo["stage"]
-            out["cap"] = min(reg["position_cap"], emo["position_cap"])     # 只收紧：取大盘和情绪中更小的
+        out["cap"] = min(cap, verified_cap(emo, "stage", "短线情绪"))
+        out["emotion"] = emo["stage"]
     return out
 
 

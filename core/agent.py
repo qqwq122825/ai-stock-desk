@@ -380,6 +380,8 @@ def _emotion_brief(cfg):
         e = emotion.sentiment()
         if e.get("error"):
             return e
+        if e.get("risk_error"):
+            return {"stage": e.get("stage"), "position_cap": 0, "error": e["risk_error"]}
         return {"stage": e["stage"], "position_cap": e["position_cap"], "tip": e["tip"], "reasons": e["reasons"],
                 "hot_themes": [{"name": t["name"], "zt": t["zt"], "max_lb": t["max_lb"],
                                 "leaders": [x["name"] for x in t["leaders"]]} for t in e["themes"][:6]]}
@@ -416,7 +418,13 @@ def size_and_check(acct, act, q, snap, cfg, watch_syms, regime_cap=None, cap_pct
         if n <= 0:
             raise OrderError("卖出数量不足一手")
         return n
-    # ---- buy ----
+    # ---- buy ---- 开/加仓必须有有效总上限；卖出不依赖行情择时。
+    if type(regime_cap) not in (float, int) or not 0 <= regime_cap <= 1:
+        raise OrderError("风控：大盘/情绪仓位上限不可用，暂停开仓和加仓")
+    if cap_pct is not None and (type(cap_pct) not in (float, int) or not 0 <= cap_pct <= 1):
+        raise OrderError("风控：委员会仓位上限无效，暂停开仓和加仓")
+    if cap_pct == 0:
+        raise OrderError("风控：委员会仓位上限为0%，禁止买入")
     if risk["block_st"] and "ST" in q["name"].upper():
         raise OrderError("风控：禁止买入 ST")
     b = market.board(sym)
@@ -482,13 +490,12 @@ def size_and_check(acct, act, q, snap, cfg, watch_syms, regime_cap=None, cap_pct
         n = n_req if n_req is not None else int(equity * 0.2 / price)
     act["_sizing"] = "；".join(notes)
     cur_val = pos["market_value"] if pos else 0
-    max_val = equity * min(risk["max_position_pct"], cap_pct or 1) - cur_val
-    if regime_cap is not None:
-        room = equity * regime_cap - snap["market_value"]
-        if room < max_val:
-            max_val = room
-            if room <= 0:
-                raise OrderError("大盘/情绪总仓位上限 %.0f%%，已用 %.0f%%" % (regime_cap * 100,
+    max_val = equity * min(risk["max_position_pct"], 1 if cap_pct is None else cap_pct) - cur_val
+    room = equity * regime_cap - snap["market_value"]
+    if room < max_val:
+        max_val = room
+        if room <= 0:
+            raise OrderError("大盘/情绪总仓位上限 %.0f%%，已用 %.0f%%" % (regime_cap * 100,
                                                                  snap["market_value"] / equity * 100))
     if risk["max_order_value"]:
         max_val = min(max_val, risk["max_order_value"])
@@ -561,7 +568,7 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                 from . import screener
                 caps[acct] = screener.position_cap(acct)["cap"]
             except Exception as e:
-                log.warning("大盘/情绪状态获取失败，不做总仓位限制: %s", e)
+                log.warning("大盘/情绪状态获取失败，暂停开仓和加仓: %s", type(e).__name__)
                 caps[acct] = None
         return caps[acct]
     for act in dec.get("actions") or []:

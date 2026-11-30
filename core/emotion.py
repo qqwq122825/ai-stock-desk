@@ -52,7 +52,13 @@ def pool(kind, date=None):
     fn, sort = POOLS[kind]
     url = ("https://push2ex.eastmoney.com/%s?ut=%s&dpt=wz.ztzt&Pageindex=0&pagesize=500&sort=%s&date=%s"
            % (fn, UT, sort.replace(":", "%3A"), date))
-    d = json.loads(market._http_get(url, timeout=8)).get("data") or {}
+    payload = json.loads(market._http_get(url, timeout=8))
+    if payload.get("rc", 0) != 0:
+        raise ValueError("情绪池接口错误")
+    d = payload.get("data") or {}
+    # 当天开市数据缺失不等于涨跌停家数为零；历史非交易日和明确的空列表仍属正常。
+    if not isinstance(d.get("pool"), list) and date == market.now().strftime("%Y%m%d") and market.is_market_open():
+        raise ValueError("当日情绪池无有效返回")
     rows = []
     for r in d.get("pool") or []:
         rows.append({"symbol": _sym(r), "name": (r.get("n") or "").replace(" ", ""), "price": (r.get("p") or 0) / 1000,
@@ -226,10 +232,14 @@ def _intraday(today, hm):
     themes = base.get("themes") or []
     if zt is not None and hm >= 1030:
         themes = hot_themes(zt)[:8] or themes      # 10:30 以后当天的题材才有参考价值
-    return dict(live or {k: base.get(k) for k in ("zt", "dt", "zb", "zb_rate", "max_lb", "yzt_avg_pct")},
+    result = dict(live or {k: base.get(k) for k in ("zt", "dt", "zb", "zb_rate", "max_lb", "yzt_avg_pct")},
                 date=today, stage=stage, position_cap=cap, tip=STAGE_TIPS[stage], reasons=why,
                 themes=themes, final=False, intraday=True, prev_stage=base["stage"], prev_date=prev_date,
                 basis="盘中：以 %s 收盘情绪为准，当天数据只往下调" % prev_date)
+    if live is None:
+        result["risk_error"] = "今日情绪池获取失败，昨收仅供参考"
+        why.append(result["risk_error"])
+    return result
 
 
 def hot_themes(zt=None, top=10):
