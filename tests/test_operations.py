@@ -50,6 +50,36 @@ class TestOperations(Base):
         self.assertEqual(operations.status()["decision"]["code"], 402)
         self.assertEqual(len(SENT), 1)
 
+    def test_model_output_fault_is_not_balance_network_or_raw_content(self):
+        from core.model_errors import ModelOutputError
+        with patch.object(operations.threading, "Thread", InlineThread):
+            for _ in range(2):
+                operations.failure("committee", ModelOutputError("FIXTURE-PRIVATE-RESPONSE"))
+        state = operations.status()["committee"]
+        self.assertFalse(state["ok"])
+        self.assertIsNone(state["code"])
+        self.assertIn("格式", state["message"])
+        self.assertEqual(len(SENT), 1)
+        for unexpected in ("402", "行情源", "FIXTURE-PRIVATE-RESPONSE"):
+            self.assertNotIn(unexpected, str(SENT) + str(state))
+
+    def test_malformed_decisions_report_format_fault_before_business_writes(self):
+        from core.model_errors import ModelOutputError
+        cfg = dict(config.DEFAULTS["ai"])
+        replies = ('{"actions":', '{"actions":[],"rules_remove":[5,{"id":6}]}')
+        with patch.object(llm, "enabled", return_value=True), patch.object(
+                llm, "load_config", return_value={"ai": cfg}), patch.object(
+                llm.agent, "build_context", return_value={}), patch.object(
+                llm, "chat", side_effect=replies) as model, patch.object(
+                llm.agent.db, "run") as write, patch.object(operations.threading, "Thread", InlineThread):
+            for _ in replies:
+                with self.assertRaises(ModelOutputError):
+                    llm.decide(trigger="offline-test")
+            self.assertEqual(model.call_count, len(replies))
+            write.assert_not_called()
+        self.assertIn("格式", operations.status()["decision"]["message"])
+        self.assertEqual(len(SENT), 1)
+
     def test_dashboard_returns_snapshot_without_waiting_for_upstream(self):
         targets = []
 

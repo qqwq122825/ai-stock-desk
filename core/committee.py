@@ -15,6 +15,7 @@
 """
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -23,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import agent, broker, db, indicators, market, news
 from .config import BASE_DIR, DATA_DIR, load_config
+from .model_errors import ModelOutputError
 
 log = logging.getLogger("committee")
 
@@ -191,10 +193,41 @@ def _f(x):
         return None
 
 
+def validate_role_output(role, op):
+    """仅验证会被持久化或执行的结构，不改变投票、置信度门槛或仓位计算。"""
+    def invalid():
+        raise ModelOutputError("委员会角色输出字段格式无效") from None
+
+    if not isinstance(op, dict) or not op or op.get("error"):
+        invalid()
+    for key in ("stance", "summary"):
+        if key in op and not isinstance(op[key], str):
+            invalid()
+    for key in ("score", "confidence", "max_position_pct", "position_pct", "entry_max",
+                "stop_loss", "target", "trailing_pct", "max_hold_days"):
+        if op.get(key) is not None:
+            value = op[key]
+            if type(value) not in (int, float):
+                invalid()
+            try:
+                if not math.isfinite(value):
+                    invalid()
+            except OverflowError:
+                invalid()
+            if key in ("confidence", "max_position_pct", "position_pct") and not 0 <= value <= 1:
+                invalid()
+    if role == "risk" and type(op.get("veto")) is not bool:
+        invalid()
+    if role == "pm":
+        decision = op.get("decision")
+        if not isinstance(decision, str) or decision.lower() not in ("buy", "add", "wait", "pass"):
+            invalid()
+        if decision.lower() in ("buy", "add") and op.get("confidence") is None:
+            invalid()
+
+
 def finalize(run_id, final):
     """组合经理结论落库。决定是否通过门禁。"""
-    if isinstance(final, str):
-        final = json.loads(final)
     cfg = load_config()["committee"]
     run = db.one("SELECT * FROM committee_runs WHERE id=?", (run_id,))
     if not run:
@@ -202,9 +235,23 @@ def finalize(run_id, final):
     risk = db.one("SELECT content FROM committee_opinions WHERE run_id=? AND role='risk' ORDER BY id DESC LIMIT 1",
                   (run_id,))
     risk = db.jloads(risk["content"], {}) if risk else {}
-    if final.get("error") or risk.get("error"):
-        # 接口故障不是投研否决，也绝不能以缺失的风控报告通过交易。
-        message = "模型调用失败，未形成有效委员会结论；请检查 API 额度/认证及运行故障"
+    message = ""
+    try:
+        if isinstance(final, str):
+            from .llm import parse_json
+            final = parse_json(final)
+        if any(isinstance(op, dict) and op.get("error") for op in (final, risk)):
+            if any(isinstance(op, dict) and op.get("error_kind") == "format" for op in (final, risk)):
+                raise ModelOutputError("委员会格式无效")
+            message = "模型调用失败，未形成有效委员会结论；请检查接口故障记录"
+        else:
+            validate_role_output("pm", final)
+            # 外部非买入结论维持原行为；没有有效风控意见绝不能批准买入。
+            if risk or final["decision"].lower() in ("buy", "add"):
+                validate_role_output("risk", risk)
+    except ModelOutputError:
+        message = "模型回复格式无效，未形成有效委员会结论；未批准交易"
+    if message:
         db.run("UPDATE committee_runs SET status='error',error=?,finished_at=? WHERE id=?",
                (message, time.time(), run_id))
         return {"run_id": run_id, "status": "error", "decision": "pass", "summary": message, "error": True}
@@ -267,24 +314,29 @@ def get_run(run_id):
 # ---------------- 内置模式 ----------------
 def _ask(role, payload, roles, cfg):
     from . import llm
+    from . import operations
     cfg = dict(cfg, _usage_source="committee:" + role)
     msgs = [{"role": "system", "content": system_prompt(role, roles)},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)}]
     last = None
-    for _ in range(2):
+    for attempt in range(2):
         try:
             answer = llm.parse_json(llm.chat(msgs, cfg))
-            from . import operations
+            validate_role_output(role, answer)
             operations.success("committee")
             return answer
         except Exception as e:
             last = e
-            from . import operations
-            operations.failure("committee", e)
-            if getattr(e, "code", None) in (401, 402, 403):
+            if attempt == 1 or getattr(e, "code", None) in (401, 402, 403):
                 break
+            if isinstance(e, ModelOutputError):
+                msgs.append({"role": "user", "content": "上次回复格式无效。请按角色要求返回单个完整的 JSON 对象，不要附解释，不要把数值或布尔字段写成对象。"})
             time.sleep(2)
-    return {"stance": "中性", "score": 0, "confidence": 0, "summary": "调用失败: %s" % last, "points": [], "error": True}
+    operations.failure("committee", last)
+    invalid = isinstance(last, ModelOutputError)
+    return {"stance": "中性", "score": 0, "confidence": 0,
+            "summary": "模型回复格式无效" if invalid else "模型接口调用失败",
+            "points": [], "error": True, "error_kind": "format" if invalid else "request"}
 
 
 def _brief(op):

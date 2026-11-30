@@ -2,6 +2,8 @@
 import threading
 import time
 
+from .model_errors import ModelOutputError
+
 _lock = threading.Lock()
 _state = {}
 _sent = {}
@@ -10,7 +12,9 @@ COOLDOWN = 1800
 
 def failure(source, error):
     code = getattr(error, "code", None)
-    reason = ("模型接口返回 402：余额/额度不足，请检查当前 API 账户" if code == 402 else
+    reason = ("模型接口已返回内容，但格式无效（JSON 或字段类型不符合约定）；请检查模型输出格式"
+              if isinstance(error, ModelOutputError) and source in ("decision", "committee") else
+              "模型接口返回 402：余额/额度不足，请检查当前 API 账户" if code == 402 else
               "模型认证失败，请检查 API Key" if code in (401, 403) else
               "请求失败（%s），请检查服务日志或行情源" % type(error).__name__)
     now = time.time()

@@ -11,6 +11,7 @@ import time
 from . import broker, db, indicators, market, notify, rules
 from .broker import OrderError
 from .config import DATA_DIR, load_config
+from .decision_format import validate_decision
 
 log = logging.getLogger("agent")
 TICK_DIR = os.path.join(DATA_DIR, "ticks")
@@ -502,7 +503,9 @@ def size_and_check(acct, act, q, snap, cfg, watch_syms, regime_cap=None, cap_pct
 # ---------------- 执行决策 ----------------
 def apply_decision(dec, agent="external", trigger="timer"):
     if isinstance(dec, str):
-        dec = json.loads(dec)
+        from .llm import parse_json
+        dec = parse_json(dec)
+    validate_decision(dec)  # 先预检整批，再写决策、规则或触发委员会。
     cfg = load_config()
     agent = dec.get("agent") or agent
     trigger = dec.get("trigger") or trigger

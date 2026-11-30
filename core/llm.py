@@ -8,6 +8,7 @@
 """
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -18,6 +19,7 @@ import urllib.parse
 
 from . import agent, market, llm_usage
 from .config import BASE_DIR, load_config
+from .model_errors import ModelOutputError
 
 log = logging.getLogger("llm")
 _lock = threading.Lock()
@@ -120,9 +122,18 @@ def chat(messages, cfg, json_mode=True):
     try:
         with urllib.request.urlopen(req, timeout=cfg.get("llm_timeout_sec", 120)) as r:
             status = getattr(r, "status", None)
-            data = json.loads(r.read().decode("utf-8"))
-        usage = data.get("usage")
-        content = data["choices"][0]["message"]["content"]
+            raw = r.read()  # I/O errors retain their original category.
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            usage = data.get("usage") if isinstance(data, dict) else None
+            choices = data["choices"]
+            if not isinstance(choices, list):
+                raise ValueError
+            content = choices[0]["message"]["content"]
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError
+        except (ValueError, KeyError, IndexError, TypeError, RecursionError):
+            raise ModelOutputError("模型接口响应不是有效的文本消息") from None
         ok = True
         return content
     except urllib.error.HTTPError as exc:
@@ -135,12 +146,35 @@ def chat(messages, cfg, json_mode=True):
 
 
 def parse_json(text):
-    text = text.strip()
-    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
+    """只接受一个完整 JSON 对象，不从正文、数组或截断的回复中提取指令。"""
+    if not isinstance(text, str):
+        raise ModelOutputError("模型输出必须是 JSON 对象文本")
+    text = text.strip().removeprefix("\ufeff").strip()
+    m = re.fullmatch(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S | re.I)
     if m:
         text = m.group(1)
-    start, end = text.find("{"), text.rfind("}")
-    return json.loads(text[start:end + 1])
+
+    def unique(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError
+            out[key] = value
+        return out
+
+    def finite(s):
+        number = float(s)
+        if not math.isfinite(number):
+            raise ValueError
+        return number
+
+    try:
+        obj = json.loads(text, object_pairs_hook=unique, parse_float=finite, parse_constant=finite)
+        if not isinstance(obj, dict):
+            raise ValueError
+        return obj
+    except (ValueError, RecursionError, OverflowError):
+        raise ModelOutputError("模型回复不是唯一、完整且有效的 JSON 对象") from None
 
 
 def enabled():
