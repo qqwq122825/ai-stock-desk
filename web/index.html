@@ -333,7 +333,8 @@ function applyMode(){
   const M=MODES[ACCT];document.body.dataset.mode=ACCT;document.body.classList.toggle('live',ACCT==='live');
   $('#bt').textContent=M.brand;$('#bs').textContent=M.sub;$('#bmark').textContent=M.icon;document.title=M.brand+' · AI 量化';
   $('#nav').innerHTML=M.nav.map(([h,t])=>`<a href="#${h}" class="${h==page?'act':''}">${t}${h=='orders'?'<i class="badge hidden" id="nbadge"></i>':''}</a>`).join('');
-  $('#toolMenu').innerHTML=TOOLS.map(([h,t])=>`<a href="#${h}" class="${h==page?'act':''}">${t}</a>`).join('')+'<a href="javascript:logout()">退出登录</a>';
+  $('#toolMenu').innerHTML=TOOLS.map(([h,t])=>`<a href="#${h}" class="${h==page?'act':''}">${t}</a>`).join('')
+    +`<a href="/v2/#${ACCT==='live'?'live':'paper'}/home">新版研究台（Vue）</a>`+'<a href="javascript:logout()">退出登录</a>';
   $('#toolBtn').classList.toggle('act',TOOLS.some(t=>t[0]==page));
   $('#modeSw').classList.toggle('on',ACCT=='live');
   if(window._st)paintStatus(window._st);

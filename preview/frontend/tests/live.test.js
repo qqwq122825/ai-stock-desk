@@ -1,0 +1,73 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {createLiveApi,createRetryGate,explainFailure,reviewState,canRetry,mergedReviews,newestBySymbol} from '../src/live-api.js'
+const reply=(val,status=200)=>({ok:status>=200 && status<300,status,json:async()=>val})
+const fixture=(respond,token='')=>{
+  const calls=[]
+  return {calls,api:createLiveApi(async(path,init)=>{calls.push({path,...init});return respond(path,init)},()=>token)}
+}
+const fail={id:3,symbol:'sz000001',name:'样例甲',account:'paper',status:'error'}
+const snap=a=>({account:a,positions:[],equity:a==='paper'?1234:980})
+test('正式首页和持仓从生产接口契约读取，账户快照和成交不混用',async()=>{
+  const {api,calls}=fixture(path=>reply(({
+    '/api/status':{now:'2026-11-30 15:30:00'},
+    '/api/autopilot?account=live':{today:{committee:1},steps:[]},
+    '/api/overview':{accounts:{paper:snap('paper'),live:snap('live')}},
+    '/api/trades?account=live':[{account:'paper',id:123},{account:'live',id:456}]
+  })[path]),'fixture')
+  const home=await api.read('home','live'), holdings=await api.read('holdings','live')
+  assert.equal(home.snapshot.equity,980);assert.deepEqual(holdings.trades,[{account:'live',id:456}])
+  assert(calls.every(c=>c.method==='GET' && c.credentials==='same-origin' && c.headers['X-Token']==='fixture' && !c.path.includes('token')))
+  await assert.rejects(api.read('screen','invalid'),/账户/)
+})
+test('最近选股用 latest.account，不用正在选股的进程账户；历史空账户仅映射到模拟盘',async()=>{
+  const rLive={...fail,id:4,account:'live'}
+  const rows=[{...fail,account:null},rLive,{...fail,id:8,account:'live'}]
+  const {api}=fixture(path=>reply(path.startsWith('/api/screen')?{account:'paper',latest:{account:'live',candidates:[]}}:rows))
+  const out=await api.read('screen','live')
+  assert.equal(out.latest.account,'live');assert.deepEqual(out.reviews.map(x=>x.id),[8,4])
+  assert.deepEqual((await api.read('reviews','paper')).reviews.map(x=>x.id),[3])
+  await assert.rejects(api.read('screen','paper'),/不匹配/)
+})
+test('空数据与读取错误分开，认证错误提示不回显密钥',async()=>{
+  const {api}=fixture(path=>reply(path.startsWith('/api/screen')?{latest:null}:[]))
+  assert.deepEqual(await api.read('screen','paper'),{latest:null,reviews:[]})
+  for(const [res,re] of [[reply({login:true},401),/重新登录/],[reply({error:'token SECRET'},401),/接口认证失败/],[reply(null,503),/503/],[reply({}),/列表/]]){
+    const {api:a}=fixture(()=>res);await assert.rejects(a.read('reviews','paper'),re)
+  }
+  assert(!explainFailure('authentication failed privatevalue').includes('privatevalue'))
+})
+test('详情核对 id、账户、股票，拒绝错配；参数不能注入 URL',async()=>{
+  const {api,calls}=fixture(()=>reply({...fail,account:null,opinions:[]}))
+  assert.equal((await api.detail('paper',3,fail.symbol)).id,3)
+  await assert.rejects(api.detail('live',3,fail.symbol),/不匹配/)
+  await assert.rejects(api.detail('paper',4,fail.symbol),/不匹配/)
+  await assert.rejects(api.detail('paper',3,'other'),/不匹配/)
+  await assert.rejects(api.detail('paper','3?token=x',fail.symbol),/编号/)
+  assert.deepEqual(calls.map(c=>[c.path,c.method]),[3,3,4,3].map(i=>['/api/committee/'+i,'GET']))
+})
+test('拒绝、等待、成功、运行中、无记录和实盘均不能发起重试',async()=>{
+  const {api,calls}=fixture(()=>{throw Error('意外的网络写入')})
+  for(const [a,r] of [['live',fail],['paper',{...fail,account:'live'}],['paper',null],
+                        ...['approved','rejected','external','running','wait'].map(status=>['paper',{...fail,status}]),
+                        ['paper',{...fail,watch:{status:'active'}}],['paper',{...fail,decision:'wait'}]]){
+    assert.equal(canRetry(a,r),false);await assert.rejects(api.retry(a,r),/只允许/)
+  }
+  assert.equal(reviewState({...fail,status:'rejected',decision:'wait'}),'wait')
+  assert.equal(reviewState({...fail,status:'rejected'}),'rejected')
+  assert.equal(calls.length,0)
+})
+test('费用确认取消不请求；连点只 POST 一次，复用回执，后续查进度只有 GET',async()=>{
+  let finish
+  const {api,calls}=fixture((path,opt)=>opt.method==='POST'?new Promise(ok=>{finish=()=>ok(reply({run_id:11,status:'running',started:false}))}):reply([{...fail,id:11,status:'approved'}]))
+  const submit=createRetryGate(api)
+  assert.equal(await submit('paper',fail,()=>false),null)
+  const a=submit('paper',fail,m=>m.includes('消耗额度'))
+  assert.equal(await submit('paper',fail,()=>true),null)
+  finish();const res=await a
+  assert.equal(res.started,false);assert.equal(res.row.id,11);assert.equal(res.row.error,undefined)
+  const rows=mergedReviews([fail],[res.row]);assert.equal(newestBySymbol(rows).get(fail.symbol).status,'running')
+  const fresh=await api.reviews('paper');assert.equal(newestBySymbol(mergedReviews(fresh,[res.row])).get(fail.symbol).status,'approved')
+  assert.deepEqual(calls.map(c=>[c.method,c.path]),[['POST','/api/committee/retry'],['GET','/api/committee?account=paper']])
+  assert.deepEqual(JSON.parse(calls[0].body),{account:'paper',run_id:3})
+})

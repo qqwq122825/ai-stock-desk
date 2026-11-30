@@ -1,0 +1,89 @@
+// Optional end-to-end check: npm run build && CHROME_BIN=/path/to/chrome node tests/browser-smoke.mjs
+// Uses only a loopback fixture server, ephemeral Chrome profile and invented stocks. No production access.
+import http from 'node:http'
+import {spawn} from 'node:child_process'
+import {mkdtemp,readFile,rm} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import path from 'node:path'
+import assert from 'node:assert/strict'
+import {fileURLToPath} from 'node:url'
+const dist=fileURLToPath(new URL('../dist/',import.meta.url))
+const index=await readFile(path.join(dist,'index.html'),'utf8')
+const who=process.env.CHROME_BIN || (process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':'chromium')
+const base={id:4,account:'paper',symbol:'FIX-A',name:'模拟样本甲',status:'error'}
+const second={id:3,account:'paper',symbol:'FIX-B',name:'模拟样本乙',status:'rejected',decision:'wait'}
+let requests=[],posted=false,reads=0
+const latest=()=>({...base,id:5,status:reads>=2?'approved':'running'})
+const acc=a=>({account:a,positions:[],equity:a==='paper'?12345:6789})
+const probe=`(async()=>{
+  const wait=async fn=>{let x;for(let i=0;i<180;i++){if(x=fn())return x;await new Promise(r=>setTimeout(r,70))}throw Error('超时: '+fn)}
+  const text=(sel,s,root=document)=>[...root.querySelectorAll(sel)].find(x=>x.textContent.trim()===s)
+  const click=(sel,s)=>{const x=text(sel,s);if(!x)throw Error('找不到 '+s);x.click()}
+  const has=s=>document.body.innerText.includes(s)
+  const check=(v,s)=>{if(!v)throw Error(s)}
+  try{
+    await wait(()=>has('12,345.00'));click('a','今日选股')
+    await wait(()=>text('button','重试审核'));const old=location.href
+    const row=text('strong','模拟样本甲').closest('tr')
+    check([...document.querySelectorAll('button')].filter(b=>b.innerText==='重试审核').length===1,'等待/未通过错误地显示了重试')
+    text('button','查看详情',row).click();await wait(()=>has('会议 #4') && has('样本意见'))
+    let count=0;window.confirm=m=>{if(!m.includes('消耗额度'))throw Error('未告知模型费用');return ++count>1}
+    text('button','重试审核',row).click();await new Promise(r=>setTimeout(r,0));await wait(()=>text('button','重试审核',row) && !text('button','重试审核',row).disabled)
+    text('button','重试审核',row).click()
+    await wait(()=>has('会议 #5'));await wait(()=>text('span','已通过',row))
+    check(location.href===old && row.isConnected,'重试触发导航或重建了原行')
+    click('a','投研委员会');await wait(()=>text('h1','投研委员会') && text('strong','模拟样本甲'))
+    click('button','查看详情');await wait(()=>has('样本意见'))
+    click('button','#4');await wait(()=>has('会议 #4'))
+    click('a','实盘 · 只读');await wait(()=>has('这个账户尚无会议记录。'))
+    check(!has('模拟样本甲') && !text('button','重试审核'),'跨账户串数据或写操作')
+    click('a','持仓成交');await wait(()=>has('6,789.00') && has('当前账户没有成交记录。'))
+    await fetch('/fixture/result',{method:'POST',body:'pass'})
+  }catch(e){await fetch('/fixture/result',{method:'POST',body:'FAIL '+e.stack})}
+})()`
+let resolveOutcome
+const outcome=new Promise(r=>resolveOutcome=r)
+const srv=http.createServer(async(req,res)=>{
+  const url=new URL(req.url,'http://127.0.0.1'), a=url.searchParams.get('account')
+  const send=(type,data,code=200)=>{res.writeHead(code,{'content-type':type});res.end(data)}
+  if(url.pathname==='/fixture/result'){let msg='';for await(const v of req)msg+=v;send('text/plain','ok');resolveOutcome(msg);return}
+  if(url.pathname==='/v2/') {send('text/html',index.replace('</body>','<script>'+probe+'</script></body>'));return}
+  if(/^\/(v2\/)?assets\/[a-zA-Z0-9_.-]+$/.test(url.pathname)){
+    const n=path.basename(url.pathname);try{send(n.endsWith('.js')?'text/javascript':'text/css',await readFile(path.join(dist,'assets',n)))}catch{send('text/plain','not found',404)};return
+  }
+  if(!url.pathname.startsWith('/api/')) {send('text/plain','not found',404);return}
+  requests.push([req.method,req.url])
+  let data
+  switch(url.pathname){
+    case '/api/status':data={now:'样例时间',session:'休市'};break
+    case '/api/autopilot':data={today:{committee:0},steps:[]};break
+    case '/api/overview':data={accounts:{paper:acc('paper'),live:acc('live')}};break
+    case '/api/trades':data=[];break
+    case '/api/screen':data={latest:{account:a,ts:'11-30 15:05',candidates:[base,second].map((r,i)=>({...r,rank:i+1,score:7}))}};break
+    case '/api/committee':
+      if(posted) reads++
+      data=a==='paper'?[...(posted?[latest()]:[]),base,second]:[];break
+    case '/api/committee/retry':{
+      let body='';for await(const v of req)body+=v
+      if(posted || body!==JSON.stringify({account:'paper',run_id:4}) || req.method!=='POST') {send('application/json','{}',400);return}
+      posted=true;data={run_id:5,started:true,status:'running'};break}
+    case '/api/committee/5':case '/api/committee/4':
+      data={...(url.pathname.endsWith('5')?latest():base),opinions:[{role:'technical',summary:'样本意见'}]};break
+    default: send('application/json','{}',404);return
+  }
+  send('application/json',JSON.stringify(data))
+})
+await new Promise(resolve=>srv.listen(0,'127.0.0.1',resolve))
+const profile=await mkdtemp(path.join(tmpdir(),'stock-vue-qa-'))
+const child=spawn(who,['--headless','--no-first-run','--disable-background-networking','--disable-sync','--disable-extensions','--disable-gpu','--user-data-dir='+profile,'http://127.0.0.1:'+srv.address().port+'/v2/'],{stdio:'ignore'})
+let timeout
+try{
+  const result=await Promise.race([outcome,new Promise(r=>{timeout=setTimeout(()=>r('browser timeout'),30000)}),new Promise(r=>child.once('error',e=>r(e.message)))])
+  assert.equal(result,'pass')
+  assert.deepEqual(requests.filter(([m])=>m!=='GET'),[['POST','/api/committee/retry']])
+  console.log('PASS: dashboard → candidates → cancel/confirm one retry → same row + polled approval → history → live empty state → live account holdings. Writes: 1 fixture POST.')
+}finally{
+  clearTimeout(timeout);child.kill('SIGTERM');srv.closeAllConnections();srv.close()
+  if(child.pid && child.exitCode===null && child.signalCode===null) await new Promise(r=>{child.once('exit',r);setTimeout(()=>{child.kill('SIGKILL');r()},2000).unref()})
+  await rm(profile,{recursive:true,force:true,maxRetries:5,retryDelay:150})
+}

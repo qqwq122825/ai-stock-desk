@@ -34,7 +34,7 @@ document.getElementById('f').onsubmit=async e=>{
   try{
     const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});
     const j=await r.json().catch(()=>({}));
-    if(r.ok){const next=new URLSearchParams(location.search).get('next')||'/';location.href=next.startsWith('/')?next:'/';return}
+    if(r.ok){const next=new URLSearchParams(location.search).get('next');location.replace(next==='v2'?'/v2/':'/');return}
     err.textContent=j.error||('登录失败 '+r.status);
   }catch(x){err.textContent='网络错误'}
   btn.disabled=false;

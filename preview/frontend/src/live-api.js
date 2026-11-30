@@ -1,0 +1,124 @@
+/** Adapter for the existing authenticated Python app. The demo has a different API. */
+const active = new Set(['running', 'external'])
+export const isActive = r => active.has(r?.status)
+const validId = id => Number.isSafeInteger(id) && id > 0
+const accountOf = x => x?.account || 'paper' // legacy committee records used NULL
+const checkAccount = a => {if (!['paper','live'].includes(a)) throw new Error('无效的账户')}
+const list = x => { if (!Array.isArray(x)) throw new Error('服务器返回了不完整的列表'); return x }
+
+export function reviewState(r) {
+  if (!r) return ''
+  if (r.status === 'error' || isActive(r)) return r.status
+  return r.watch?.status === 'active' || r.decision === 'wait' ? 'wait' : r.status
+}
+export const canRetry = (account, r) => account === 'paper' && accountOf(r) === 'paper' &&
+  r?.status === 'error' && r.watch?.status !== 'active' && r.decision !== 'wait' && validId(r.id)
+export function explainFailure(raw) {
+  const s=String(raw || '')
+  if (/402|余额|insufficient|billing|payment/i.test(s)) return '模型服务提示额度或余额不足，请检查账户后再试。'
+  if (/401|403|认证|鉴权|unauthori|invalid.*key/i.test(s)) return '模型认证未通过，请在设置中检查密钥。'
+  if (/429|rate.limit|限流/i.test(s)) return '模型请求过于频繁，请稍后再试。'
+  if (/timeout|超时|connection|网络/i.test(s)) return '连接或请求超时，请检查网络和代理。'
+  return '未形成有效结论，请检查模型连接和服务器运行记录。'
+}
+function checkResponse(obj, account, id, symbol) {
+  if (!obj || obj.id !== id || accountOf(obj) !== account || (symbol && obj.symbol !== symbol)) {
+    throw new Error('服务器返回了不匹配的会议，未展示。')
+  }
+  return obj
+}
+export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return localStorage.getItem('tk')}catch{return ''}}) {
+  async function request(path, signal, body) {
+    const control=new AbortController()
+    const stop=()=>control.abort()
+    if (signal?.aborted) control.abort()
+    else signal?.addEventListener('abort',stop,{once:true})
+    const timer=setTimeout(stop,20000)
+    try {
+      const headers={Accept:'application/json'}
+      const t=token(); if(t) headers['X-Token']=t
+      if(body) headers['Content-Type']='application/json'
+      const res=await fetchFn(path,{method:body?'POST':'GET',credentials:'same-origin',cache:'no-store',headers,signal:control.signal,...(body?{body:JSON.stringify(body)}:{})})
+      const data=await res.json().catch(()=>null)
+      if(!res.ok){
+        if(res.status===401) throw new Error(data?.login?'登录已过期，请重新登录。':'接口认证失败，请在原版确认 API 访问配置。')
+        if(res.status===403) throw new Error('没有访问权限。')
+        if(res.status===429) throw new Error('请求过于频繁，请稍后再试。')
+        throw new Error('服务器未完成请求（HTTP '+res.status+'）。')
+      }
+      if(data==null) throw new Error('服务器没有返回有效数据。')
+      return data
+    }catch(e){
+      if(control.signal.aborted) throw new Error(signal?.aborted?'已取消读取':'服务器响应超时。')
+      if(e instanceof TypeError) throw new Error('网络未接通，请稍后刷新。')
+      throw e
+    }finally{clearTimeout(timer);signal?.removeEventListener('abort',stop)}
+  }
+  const q=(account)=>{checkAccount(account); return '?account='+account}
+  const reviews=async(a,s)=>list(await request('/api/committee'+q(a),s))
+    .filter(x=>x && accountOf(x)===a && validId(x.id) && x.symbol)
+    .sort((l,r)=>r.id-l.id)
+  const balance=async(a,s)=>{
+    checkAccount(a)
+    const x=(await request('/api/overview',s)).accounts?.[a]
+    if(!x || x.account!==a) throw new Error('账户快照不匹配，未展示。')
+    return {...x,positions:list(x.positions)}
+  }
+  return {
+    reviews,
+    async read(page,a,s){
+      checkAccount(a)
+      if(page==='home'){
+        const [system,auto,snapshot]=await Promise.all([request('/api/status',s),request('/api/autopilot'+q(a),s),balance(a,s)])
+        if(!system?.now || !auto?.today || !Array.isArray(auto.steps)) throw new Error('系统状态不完整。')
+        return {system,auto,snapshot}
+      }
+      if(page==='holdings'){
+        const [snapshot,trades]=await Promise.all([balance(a,s),request('/api/trades'+q(a),s)])
+        return {snapshot,trades:list(trades).filter(t=>t?.account===a)}
+      }
+      if(page==='reviews') return {reviews:await reviews(a,s)}
+      if(page==='screen'){
+        const [screen,rs]=await Promise.all([request('/api/screen'+q(a),s),reviews(a,s)])
+        if(!Object.hasOwn(screen,'latest') || (screen.latest && (screen.latest.account!==a || !Array.isArray(screen.latest.candidates)))) throw new Error('候选池数据不完整或账户不匹配。')
+        return {latest:screen.latest,reviews:rs}
+      }
+      throw new Error('未知页面')
+    },
+    async detail(a,id,symbol,s){
+      checkAccount(a); if(!validId(id)) throw new Error('无效会议编号')
+      return checkResponse(await request('/api/committee/'+id,s),a,id,symbol)
+    },
+    async retry(a,r,s){
+      if(!canRetry(a,r)) throw new Error('只允许重新提交模拟盘已出错的会议。')
+      const result=await request('/api/committee/retry',s,{account:'paper',run_id:r.id})
+      if(!validId(result.run_id) || !result.status || typeof result.started!=='boolean') throw new Error('重试回执不完整。')
+      return result
+    }
+  }
+}
+export const liveApi=createLiveApi()
+
+// Merge acknowledged runs that are not in a lagging GET yet. New attempts never inherit
+// the previous failure, thesis, watch or timestamps. The server remains authoritative.
+export function mergedReviews(rows, acknowledgements) {
+  const result=[...rows], seen=new Set(rows.map(r=>r.id))
+  for(const r of acknowledgements) if(!seen.has(r.id)) {result.push(r);seen.add(r.id)}
+  return result.sort((a,b)=>b.id-a.id)
+}
+export function newestBySymbol(rows) {
+  const by=new Map()
+  for(const row of rows) if(!by.has(row.symbol) || by.get(row.symbol).id<row.id) by.set(row.symbol,row)
+  return by
+}
+export function createRetryGate(api=liveApi) {
+  const pending=new Set()
+  return async (account,run,confirm,signal)=>{
+    if(!canRetry(account,run) || pending.has(run.id) || !confirm('重新审核将调用模型、消耗额度；仅重新开会，不直接下单。确认重试吗？')) return null
+    pending.add(run.id)
+    try{
+      const res=await api.retry(account,run,signal)
+      return {started:res.started,row:{account,id:res.run_id,name:run.name,symbol:run.symbol,status:res.status}}
+    }finally{pending.delete(run.id)}
+  }
+}

@@ -20,6 +20,12 @@ from core import agent, auth, broker, config, db, llm, market, notify, rules  # 
 from core.engine import Monitor  # noqa: E402
 
 WEB_DIR = os.path.join(config.BASE_DIR, "web")
+V2_ASSETS = {
+    "/v2/": ("index.html", "text/html"),
+    "/v2/v2-app.js": ("v2-app.js", "application/javascript"),
+    "/v2/v2-app.css": ("v2-app.css", "text/css"),
+    "/v2/THIRD-PARTY.txt": ("THIRD-PARTY.txt", "text/plain"),
+}
 log = logging.getLogger("app")
 MONITOR = None
 ROUTES = []
@@ -479,12 +485,15 @@ def api_entry_watch(q, body):
 
 @route("GET", "/api/committee")
 def api_committee_list(q, body):
-    rows = db.all("SELECT id,ts,symbol,name,account,intent,mode,trigger,status,decision,confidence,price,error "
+    rows = db.all("SELECT id,ts,symbol,name,account,intent,mode,committee_runs.trigger,status,decision,confidence,price,error "
                   "FROM committee_runs WHERE COALESCE(NULLIF(account,''),'paper')=? ORDER BY id DESC LIMIT 50",
                   (q.get("account", "paper"),))
+    if not rows:
+        return []
     ws = {}
+    run_ids = tuple(r["id"] for r in rows)
     for w in db.all("SELECT run_id,status,entry,kind,expires_at,rerun_id FROM entry_watch WHERE run_id IN (%s)"
-                    % ",".join(str(int(r["id"])) for r in rows) if rows else "SELECT 1 WHERE 0"):
+                    % ",".join("?" for _ in run_ids), run_ids):
         ws[w["run_id"]] = w
     for r in rows:
         w = ws.get(r["id"])
@@ -572,6 +581,30 @@ class Handler(BaseHTTPRequestHandler):
             ip = (self.headers.get("X-Forwarded-For") or ip).split(",")[0].strip()
         return ip
 
+    @staticmethod
+    def _is_v2(path):
+        return path == "/v2" or path.startswith("/v2/")
+
+    def _serve_v2(self, method, path):
+        """正式 Vue UI 与旧页共用当前进程和登录；只发布固定构建产物。"""
+        if method != "GET":
+            return self._send(405, {"error": "method not allowed"}, headers={"Allow": "GET"})
+        if path == "/v2":
+            return self._send(302, b"", "text/plain", headers={"Location": "/v2/"})
+        asset = V2_ASSETS.get(path)
+        if asset is None:
+            return self._send(404, {"error": "not found"})
+        name, mime = asset
+        try:
+            with open(os.path.join(WEB_DIR, "v2", name), "rb") as f:
+                content = f.read()
+        except FileNotFoundError:
+            return self._send(503, {"error": "新版页面构建产物不完整，可先访问旧版 /"})
+        return self._send(200, content, mime + "; charset=utf-8", headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'",
+        })
+
     def _auth(self, method, u):
         """返回 True 表示已处理（登录相关或拦截），False 表示放行。"""
         if u.path == "/login":
@@ -598,14 +631,15 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/logout":
             self._send(200, {"ok": True}, headers={"Set-Cookie": auth.clear_cookie_header()})
             return True
-        if u.path.endswith(".js") and os.path.isfile(os.path.join(WEB_DIR, os.path.basename(u.path))):
+        v2 = self._is_v2(u.path)
+        if not v2 and u.path.endswith(".js") and os.path.isfile(os.path.join(WEB_DIR, os.path.basename(u.path))):
             return False                    # 静态库（echarts）不需要登录
         if auth.valid(self.headers.get("Cookie")):
             return False
         if u.path.startswith("/api/"):
             self._send(401, {"error": "请先登录", "login": True})
         else:
-            self._send(302, b"", "text/plain", headers={"Location": "/login"})
+            self._send(302, b"", "text/plain", headers={"Location": "/login?next=v2" if v2 else "/login"})
         return True
 
     def _handle(self, method):
@@ -613,6 +647,8 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         if self._auth(method, u):
             return
+        if self._is_v2(u.path):
+            return self._serve_v2(method, u.path)
         if not u.path.startswith("/api/"):
             name = os.path.basename(u.path)
             static = os.path.join(WEB_DIR, name)
