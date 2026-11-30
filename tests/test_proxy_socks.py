@@ -5,6 +5,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+import isolated_data  # Bind a private root before importing any core module.
 from core import proxy
 
 

@@ -3,6 +3,7 @@ import json
 import unittest
 from unittest.mock import patch
 
+import isolated_data  # Bind a private root before importing any core module.
 from core import agent, committee, llm, operations
 from core.model_errors import ModelOutputError
 

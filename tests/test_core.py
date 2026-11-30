@@ -1,14 +1,13 @@
 """离线单元测试（不联网，用假行情）。运行：python3 -m unittest discover tests -v"""
 import json
 import os
-import shutil
 import sys
-import tempfile
 import time
 import unittest
 
-TMP = tempfile.mkdtemp(prefix="aistock_test_")
-os.environ["AI_STOCK_DATA_DIR"] = TMP
+from isolated_data import ROOT, assert_safe
+
+TMP = str(ROOT)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core import agent, broker, config, db, indicators, market, rules  # noqa: E402
@@ -89,6 +88,7 @@ agent.notify.send = notify.send
 
 class Base(unittest.TestCase):
     def setUp(self):
+        assert_safe(config, db)
         if os.path.exists(db.DB_PATH):
             os.remove(db.DB_PATH)
         config.save_config({"paper": {"slippage_pct": 0, "initial_cash": 10000},
@@ -1509,10 +1509,6 @@ class TestReviewAndHousekeeping(Base):
         for k in range(10):                                                    # 只留 7 份
             housekeeping.backup(now=time.time() - k * 86400)
         self.assertEqual(len([f for f in os.listdir(housekeeping.BACKUP_DIR) if f.endswith(".zip")]), 7)
-
-
-def tearDownModule():
-    shutil.rmtree(TMP, ignore_errors=True)
 
 
 if __name__ == "__main__":
