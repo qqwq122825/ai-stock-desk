@@ -262,8 +262,15 @@ def finalize(run_id, final):
         decision = "pass"; notes.append("风控官否决：%s" % risk.get("veto_reason"))
     if decision in ("buy", "add") and conf < cfg["min_confidence"]:
         decision = "pass"; notes.append("组合经理置信度 %.2f < %.2f" % (conf, cfg["min_confidence"]))
-    if risk.get("max_position_pct") is not None and final.get("position_pct"):
-        final["position_pct"] = min(float(final["position_pct"]), float(risk["max_position_pct"]))
+    if risk.get("max_position_pct") is not None:
+        risk_cap = float(risk["max_position_pct"])
+        if final.get("position_pct") is not None:
+            final["position_pct"] = min(float(final["position_pct"]), risk_cap)
+        elif decision in ("buy", "add"):
+            # 未指定仓位沿用旧的自动执行缺省值，风险官只能再收紧。
+            final["position_pct"] = min(0.2, risk_cap)
+    if decision in ("buy", "add") and final.get("position_pct") == 0:
+        decision = "pass"; notes.append("本次会议允许仓位为零，不授权买入")
     final["decision"] = decision
     if notes:
         final["gate_notes"] = notes
@@ -280,17 +287,49 @@ def finalize(run_id, final):
     return dict(final, run_id=run_id, status=status)
 
 
-def approved_run(sym, account="paper"):
-    """门禁：该账户有效期内最近一次通过的委员会结论（模拟盘和实盘的委员会互不通用）。"""
-    hours = load_config()["committee"]["valid_hours"]
-    rows = db.all("SELECT * FROM committee_runs WHERE symbol=? AND COALESCE(NULLIF(account,''),'paper')=? AND status='approved' "
-                  "AND finished_at>=? ORDER BY id DESC LIMIT 1",
-                  (market.normalize(sym), account or "paper", time.time() - hours * 3600))
-    if not rows:
+def current_review(sym, account="paper"):
+    """只看本账户本标的最新发起的会议，再查有效期；绝不回退到旧批准。"""
+    r = db.one("SELECT * FROM committee_runs WHERE symbol=? AND COALESCE(NULLIF(account,''),'paper')=? "
+               "ORDER BY id DESC LIMIT 1", (market.normalize(sym), account or "paper"))
+    if not r:
         return None
-    r = rows[0]
-    r["final"] = db.jloads(r["final"], {})
-    return r
+    return _unexpired(r, load_config()["committee"]["valid_hours"], time.time())
+
+
+def _unexpired(row, hours, now):
+    stamp = row["finished_at"] or row["ts"]
+    if not stamp or stamp + hours * 3600 < now:
+        return None
+    return dict(row, final=db.jloads(row["final"], {}), expires_at=stamp + hours * 3600)
+
+
+def candidate_reviews(account, symbols, hours):
+    """批量只读，与买入门禁同一版本规则。空值不是许可；备注不参与授权。"""
+    symbols = tuple(dict.fromkeys(symbols))
+    if not symbols:
+        return {}
+    slots = ",".join("?" for _ in symbols)
+    rows = db.all("SELECT id,symbol,ts,finished_at,status,decision,final FROM committee_runs "
+                  "WHERE id IN (SELECT MAX(id) FROM committee_runs WHERE COALESCE(NULLIF(account,''),'paper')=? "
+                  "AND symbol IN (" + slots + ") GROUP BY symbol)", (account, *symbols))
+    out = {}
+    now = time.time()
+    for row in rows:
+        r = _unexpired(row, hours, now)
+        if not r:
+            continue
+        ok = r["status"] == "approved" and bool(r["finished_at"])
+        brief = {"id": r["id"], "status": r["status"], "decision": r["decision"], "authorized": ok,
+                 "expires_at": market.datetime.fromtimestamp(r["expires_at"], market.CN_TZ).isoformat()}
+        if ok:
+            brief.update({k: r["final"].get(k) for k in ("entry_max", "stop_loss", "target", "position_pct")})
+        out[r["symbol"]] = brief
+    return out
+
+
+def approved_run(sym, account="paper"):
+    r = current_review(sym, account)
+    return r if r and r["status"] == "approved" and r["finished_at"] else None
 
 
 def get_run(run_id):
@@ -469,14 +508,20 @@ def _run_async_locked(sym, account="paper", intent="open", trigger="auto", then_
         try:
             res = run_builtin(sym, account, intent, trigger, rid=rid)
             if then_execute and res["status"] == "approved":
+                requested = then_execute.get("position_pct")
+                allowed = res.get("position_pct")
+                pct = min(1.0 if requested is None else float(requested), 0.2 if allowed is None else float(allowed))
+                if pct <= 0:
+                    log.info("委员会#%d 自动执行跳过：允许仓位为零", rid)
+                    return
                 act = dict(then_execute, symbol=sym, action="buy",
-                           position_pct=min(float(then_execute.get("position_pct") or 1), res.get("position_pct") or 0.2),
+                           position_pct=pct,
                            confidence=res.get("confidence", 0.7),
                            reason="投研委员会#%d通过：%s" % (res["run_id"], res.get("thesis", "")[:120]))
                 act.pop("shares", None)
                 act.pop("amount", None)
                 agent.apply_decision({"market_view": "委员会#%d 自动执行" % res["run_id"], "actions": [act]},
-                                     agent="committee#%d" % res["run_id"], trigger=trigger)
+                                     agent="committee#%d" % res["run_id"], trigger=trigger, expected_review_id=res["run_id"])
             else:
                 from . import notify
                 notify.send("投研委员会#%d：%s %s" % (res["run_id"], res.get("decision"), _name(sym)),

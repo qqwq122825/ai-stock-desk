@@ -220,9 +220,13 @@ def build_context(with_ticks=True, with_intel=True):
         for ac in cfg["ai"]["accounts"]:      # 每个账户自己的候选池
             lc = screener.latest_candidates(10, ac)
             if lc:
-                cands[ac] = {"screen_time": lc["ts"], "items": [
-                    {k: c.get(k) for k in ("rank", "symbol", "name", "industry", "score", "price", "reasons")}
-                    for c in lc["candidates"]]}
+                from . import committee
+                items = [{k: c.get(k) for k in ("rank", "symbol", "name", "industry", "score", "price", "reasons")}
+                         for c in lc["candidates"]]
+                cands[ac] = {"screen_time": lc["ts"], "items": items}
+                reviews = committee.candidate_reviews(ac, [c["symbol"] for c in items], cfg["committee"]["valid_hours"])
+                for item in items:
+                    item["current_review"] = reviews.get(item["symbol"])
         cands = cands or None
     except Exception:
         pass
@@ -501,7 +505,7 @@ def size_and_check(acct, act, q, snap, cfg, watch_syms, regime_cap=None, cap_pct
 
 
 # ---------------- 执行决策 ----------------
-def apply_decision(dec, agent="external", trigger="timer"):
+def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id=None):
     if isinstance(dec, str):
         from .llm import parse_json
         dec = parse_json(dec)
@@ -576,9 +580,17 @@ def apply_decision(dec, agent="external", trigger="timer"):
                 r["symbol"], r["name"] = q["symbol"], q["name"]
                 snap = broker.snapshot(acct)
                 cap_pct = None
-                if side == "buy" and cfg["committee"]["required_for_buy"]:
+                if side == "buy" and (cfg["committee"]["required_for_buy"] or expected_review_id is not None):
                     from . import committee, llm
-                    run = committee.approved_run(q["symbol"], acct)
+                    run = committee.current_review(q["symbol"], acct)
+                    if expected_review_id is not None and (not run or run["id"] != expected_review_id):
+                        raise OrderError("投研委员会#%d不再是当前授权，忽略旧会议回调" % expected_review_id)
+                    if run and (run["status"] != "approved" or not run["finished_at"]):
+                        r["committee_run"] = run["id"]
+                        reason = ("等回踩" if run.get("decision") == "wait" else
+                                  {"rejected": "未通过", "error": "审核出错，等待重试",
+                                   "running": "审核中", "external": "等待外部审核"}.get(run["status"], "未形成有效批准"))
+                        raise OrderError("最新投研委员会#%d：%s；本次不买" % (run["id"], reason))
                     if not run:
                         if cfg["committee"]["auto_run_builtin"] and llm.enabled():
                             started = committee.run_async(q["symbol"], acct, "add" if any(
