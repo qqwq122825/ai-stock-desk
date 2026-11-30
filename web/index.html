@@ -1021,7 +1021,8 @@ async function pageSettings(){
     <label>外部AI唤醒命令</label>${inp('ai','wakeup_command','text','异动时执行，如 claude -p "$(cat prompts/02_异动调研.md)"')}
     <label>唤醒冷却(分)</label>${inp('ai','wakeup_cooldown_min','number')}
     <span></span><div class="row"><button class="pri" onclick="saveCfg(true)">保存并测试连接</button><button onclick="testLLMConnection()">测试已保存连接</button></div>
-    <span></span><div id="llm_test_msg" role="status" aria-live="polite" class="mute">修改 Key / 接口 / 模型并保存后立即校验；决策、委员会模型分别测试。仅发极短请求，不执行交易。</div></div></div>
+    <span></span><div id="llm_test_msg" role="status" aria-live="polite" class="mute">修改 Key / 接口 / 模型并保存后立即校验；决策、委员会模型分别测试。仅发极短请求，不执行交易。</div>
+    <label>模型用量</label><div><button onclick="loadLLMUsage()">查看近24小时用量（不调用模型）</button><div id="llm_usage" class="mute" role="status">只统计功能上线后的调用；历史费用未知，不伪造金额。</div></div></div></div>
   <div class="card"><h3>风控</h3><div class="form">${Object.keys(c.risk).map(k=>`<label>${{min_confidence:'最低置信度',max_position_pct:'单票仓位上限(0-1)',max_positions:'最多持仓只数',max_daily_trades:'每日最多成交',daily_loss_limit_pct:'当日熔断(如-0.05)',max_order_value:'单笔上限(0不限)',block_st:'禁买ST',restrict_to_watchlist:'只买自选',max_chase_pct:'追高上限(涨幅%)'}[k]||k}</label>${typeof c.risk[k]=='boolean'?chk('risk',k):inp('risk',k,'number')}`).join('')}
     <span></span><button class="pri" onclick="saveCfg()">保存</button></div></div>
   <div class="card"><h3>行情代理 <span class="mute r">服务器拿不到行情时用</span></h3><div class="form">
@@ -1110,6 +1111,18 @@ async function saveCfg(testModel=false){const p={};document.querySelectorAll('[d
   const saved=await post('/api/config',p);toast('已保存');status();
   if(testModel||saved.llm_test_required)await testLLMConnection()}
 let LLM_TESTING=false;
+async function loadLLMUsage(){const epoch=viewEpoch;
+  try{const r=await api('/api/llm/usage'),el=$('#llm_usage');if(epoch!==viewEpoch||!el)return;
+    const n=x=>x==null?'未知':esc(x);
+    if(!r.metering_available){el.innerHTML=r.error?'⚠️ 用量账本读取失败：'+esc(r.error):'尚无用量账本；不能据此判断未发生调用，历史用量和费用未知。';return}
+    const tokens=(x,key,label)=>label+'已知部分 '+n((x.token_totals||{})[key])+' tokens（覆盖 '+n((x.known_token_calls||{})[key])+'/'+n(x.calls)+' 次调用）';
+    el.innerHTML=`已记录调用 ${n(r.calls)} · 接口成功 ${n(r.successes)} · 接口失败 ${n(r.failures)}<br>`+
+      ['prompt_tokens','completion_tokens','total_tokens'].map((k,i)=>tokens(r,k,['输入','输出','合计'][i])).join('<br>')+
+      `<br>完全未返回用量的调用 ${n(r.unknown_usage_calls)}；接口成功不代表决策或交易成功。金额以供应商账单为准`+
+      Object.entries(r.by_source||{}).map(([s,x])=>'<br>'+esc(s)+'：'+n(x.calls)+'次 · '+tokens(x,'total_tokens','合计')).join('')+
+      (r.malformed_lines?'<br>⚠️ 跳过 '+n(r.malformed_lines)+' 行损坏记录，统计不完整':'')+
+      (r.truncated?'<br>⚠️ 日志较大，仅汇总最近部分，非完整账单':'')+(r.error?'<br>⚠️ '+esc(r.error):'');
+  }catch(e){const el=$('#llm_usage');if(epoch===viewEpoch&&el)el.textContent='用量读取失败，请稍后重试'}}
 async function testLLMConnection(){
   if(LLM_TESTING)return;
   LLM_TESTING=true;const epoch=viewEpoch;

@@ -448,6 +448,7 @@ def _ask_llm(question):
                   "不要用 markdown 表格和 ** 加粗。你不能下单、不能改设置：买卖由系统的 AI 和投研委员会按规则执行，"
                   "实盘订单要用户回「确认 编号」。涉及要不要买卖的，说清楚系统的判断和理由，提醒这不是投资建议。")
     cfgai = load_config()["ai"]
+    cfgai = dict(cfgai, _usage_source="wechat")
     text = llm.chat([{"role": "system", "content": sys_prompt},
                      {"role": "user", "content": "系统数据：\n%s\n\n用户问：%s" % (ctx_txt, question)}],
                     cfgai, json_mode=False)

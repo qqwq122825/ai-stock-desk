@@ -16,7 +16,7 @@ import urllib.request
 import urllib.error
 import urllib.parse
 
-from . import agent, market
+from . import agent, market, llm_usage
 from .config import BASE_DIR, load_config
 
 log = logging.getLogger("llm")
@@ -49,7 +49,8 @@ def test_connection():
         results = []
         for model in dict.fromkeys([cfg.get("llm_model"), cfg.get("committee_model") or cfg.get("llm_model")]):
             started = time.monotonic()
-            result = {"model": model, "ok": False, "code": None}
+            result = {"model": llm_usage.model_label(model, cfg.get("llm_api_key")), "ok": False, "code": None}
+            usage = None
             try:
                 payload = {"model": model, "messages": [{"role": "user", "content": "Reply OK only. Connection test, no trading."}],
                            "max_tokens": 32, "stream": False}
@@ -58,6 +59,7 @@ def test_connection():
                 with opener.open(req, timeout=10) as response:
                     result["code"] = response.status
                     data = json.loads(response.read(65536).decode("utf-8"))
+                usage = data.get("usage")
                 message = data["choices"][0]["message"]
                 if not isinstance(message, dict) or not any(isinstance(message.get(k), str) and message[k].strip()
                                                            for k in ("content", "reasoning_content")):
@@ -76,6 +78,8 @@ def test_connection():
             except Exception:
                 result["message"] = "接口已响应但返回格式异常，请检查模型兼容性"
             result["ms"] = round((time.monotonic() - started) * 1000)
+            _record_usage(source="connection_test", model=result["model"], ok=result["ok"], status=result["code"],
+                          duration_ms=result["ms"], usage=usage)
             results.append(result)
         ok = all(r["ok"] for r in results)
         return {"ok": ok, "message": "全部模型已接通（仅连接测试，未执行交易）" if ok else "连接测试未全部通过，请查看各模型结果",
@@ -93,6 +97,14 @@ def _prompt():
         return "你是A股交易决策助手，只输出 JSON 决策。"
 
 
+def _record_usage(*, api_key=None, **fields):
+    try:
+        fields["model"] = llm_usage.model_label(fields.get("model"), api_key)
+        llm_usage.record(**fields)
+    except Exception:
+        pass  # Metering must never alter a model result, even if its implementation fails.
+
+
 def chat(messages, cfg, json_mode=True):
     body = {"model": cfg["llm_model"], "messages": messages, "temperature": 0.3}
     if json_mode:
@@ -101,9 +113,23 @@ def chat(messages, cfg, json_mode=True):
                                  data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json",
                                           "Authorization": "Bearer " + cfg["llm_api_key"]})
-    with urllib.request.urlopen(req, timeout=cfg.get("llm_timeout_sec", 120)) as r:
-        data = json.loads(r.read().decode("utf-8"))
-    return data["choices"][0]["message"]["content"]
+    started = time.monotonic()
+    ok, status, usage = False, None, None
+    try:
+        with urllib.request.urlopen(req, timeout=cfg.get("llm_timeout_sec", 120)) as r:
+            status = getattr(r, "status", None)
+            data = json.loads(r.read().decode("utf-8"))
+        usage = data.get("usage")
+        content = data["choices"][0]["message"]["content"]
+        ok = True
+        return content
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        raise
+    finally:
+        _record_usage(source=cfg.get("_usage_source", "unclassified"),
+                      model=cfg.get("llm_model"), api_key=cfg.get("llm_api_key"),
+                      ok=ok, status=status, duration_ms=(time.monotonic()-started)*1000, usage=usage)
 
 
 def parse_json(text):
@@ -122,7 +148,7 @@ def enabled():
 
 def decide(trigger="manual", focus=None):
     """同步调用一次大模型并执行决策。返回 results。"""
-    cfg = load_config()["ai"]
+    cfg = dict(load_config()["ai"], _usage_source="decision")
     if not enabled():
         raise RuntimeError("内置大模型未启用（设置里填 llm_api_key 并打开 llm_enabled）")
     with _lock:

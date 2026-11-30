@@ -109,6 +109,8 @@ def main():
     p.add_argument("--days", type=int, default=20)
     p = sub.add_parser("health")
     p.add_argument("--hours", type=float, default=24)
+    p = sub.add_parser("llm-usage", help="只读模型用量（不调用模型、不初始化交易数据库）")
+    p.add_argument("--hours", type=float, default=24)
     p = sub.add_parser("request-restart")
     p.add_argument("reason")
     sub.add_parser("regime")
@@ -139,6 +141,10 @@ def main():
     p.add_argument("--account", default="paper")
     a = ap.parse_args()
 
+    if a.cmd == "llm-usage":
+        from core import llm_usage
+        out(llm_usage.summary(hours=a.hours))
+        return
     db.init_db()
     if a.cmd == "context":
         ctx = agent.build_context(with_ticks=not a.no_ticks, with_intel=not a.no_intel)

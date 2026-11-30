@@ -12,7 +12,7 @@ const index=await readFile(path.join(dist,'index.html'),'utf8')
 const who=process.env.CHROME_BIN || (process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':'chromium')
 const base={id:4,account:'paper',symbol:'FIX-A',name:'模拟样本甲',status:'error'}
 const second={id:3,account:'paper',symbol:'FIX-B',name:'模拟样本乙',status:'rejected',decision:'wait'}
-let requests=[],posted=false,reads=0
+let requests=[],posted=false,reads=0,usageReads=0
 const latest=()=>({...base,id:5,status:reads>=2?'approved':'running'})
 const acc=a=>({account:a,positions:[],equity:a==='paper'?12345:6789})
 const probe=`(async()=>{
@@ -38,6 +38,12 @@ const probe=`(async()=>{
     click('a','实盘 · 只读');await wait(()=>has('这个账户尚无会议记录。'))
     check(!has('模拟样本甲') && !text('button','重试审核'),'跨账户串数据或写操作')
     click('a','持仓成交');await wait(()=>has('6,789.00') && has('当前账户没有成交记录。'))
+    click('a','模型用量');await wait(()=>has('尚无用量账本'))
+    check(has('整套服务') && !text('a','实盘 · 只读'),'服务总账错标为个人账户')
+    click('button','刷新用量');await wait(()=>has('未能读取用量账本'))
+    click('button','刷新用量');await wait(()=>has('统计不完整') && has('1,234') && has('盘中决策'))
+    check(has('未知') && has('缺失不按零计算'),'缺失用量被表示为零')
+    click('button','按模型');await wait(()=>has('model-fixture'))
     await fetch('/fixture/result',{method:'POST',body:'pass'})
   }catch(e){await fetch('/fixture/result',{method:'POST',body:'FAIL '+e.stack})}
 })()`
@@ -59,6 +65,13 @@ const srv=http.createServer(async(req,res)=>{
     case '/api/autopilot':data={today:{committee:0},steps:[]};break
     case '/api/overview':data={accounts:{paper:acc('paper'),live:acc('live')}};break
     case '/api/trades':data=[];break
+    case '/api/llm/usage':{
+      const b={calls:2,successes:1,failures:1,unknown_usage_calls:1,
+        token_totals:{prompt_tokens:1234,completion_tokens:0,total_tokens:null},known_token_calls:{prompt_tokens:1,completion_tokens:1,total_tokens:0}}
+      usageReads++
+      data=usageReads===1?{metering_available:false,error:null}:usageReads===2?{metering_available:false,error:'fixture error'}:
+        {...b,metering_available:true,error:null,truncated:true,malformed_lines:0,by_source:{decision:b},by_model:{'model-fixture':b}}
+      break}
     case '/api/screen':data={latest:{account:a,ts:'11-30 15:05',candidates:[base,second].map((r,i)=>({...r,rank:i+1,score:7}))}};break
     case '/api/committee':
       if(posted) reads++
@@ -81,6 +94,8 @@ try{
   const result=await Promise.race([outcome,new Promise(r=>{timeout=setTimeout(()=>r('browser timeout'),30000)}),new Promise(r=>child.once('error',e=>r(e.message)))])
   assert.equal(result,'pass')
   assert.deepEqual(requests.filter(([m])=>m!=='GET'),[['POST','/api/committee/retry']])
+  assert.equal(usageReads,3)
+  console.log('PASS: global metering missing → read error → partial token data → model grouping. 3 read-only GETs.')
   console.log('PASS: dashboard → candidates → cancel/confirm one retry → same row + polled approval → history → live empty state → live account holdings. Writes: 1 fixture POST.')
 }finally{
   clearTimeout(timeout);child.kill('SIGTERM');srv.closeAllConnections();srv.close()

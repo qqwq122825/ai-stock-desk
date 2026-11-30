@@ -267,6 +267,7 @@ def get_run(run_id):
 # ---------------- 内置模式 ----------------
 def _ask(role, payload, roles, cfg):
     from . import llm
+    cfg = dict(cfg, _usage_source="committee:" + role)
     msgs = [{"role": "system", "content": system_prompt(role, roles)},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)}]
     last = None

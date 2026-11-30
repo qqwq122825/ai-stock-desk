@@ -1,4 +1,5 @@
 /** Adapter for the existing authenticated Python app. The demo has a different API. */
+import {readUsageSummary} from './usage.js'
 const active = new Set(['running', 'external'])
 export const isActive = r => active.has(r?.status)
 const validId = id => Number.isSafeInteger(id) && id > 0
@@ -66,6 +67,7 @@ export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return
   }
   return {
     reviews,
+    async usage(signal){return readUsageSummary(await request('/api/llm/usage',signal))},
     async read(page,a,s){
       checkAccount(a)
       if(page==='home'){

@@ -332,6 +332,12 @@ def api_llm_test(q, body):
     return llm.test_connection()
 
 
+@route("GET", "/api/llm/usage")
+def api_llm_usage(q, body):
+    from core import llm_usage
+    return llm_usage.summary(hours=24)
+
+
 @route("GET", "/api/proxy/status")
 def api_proxy_status(q, body):
     from core import proxy
