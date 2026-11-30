@@ -8,13 +8,35 @@ const script = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].a
 
 function harness() {
   const elements = new Map(), posts = [], timers = new Map(), errors = [], toasts = [];
-  let timerId = 0;
+  let timerId = 0, rows = [], rootWrites = 0;
+  const gets = [];
+  // Build only the row boundaries used by the real page; tests read the real rendered
+  // attributes/handlers instead of supplying the result the page is expected to paint.
+  function mountRows(markup) {
+    rows.forEach(row => {row.isConnected = false;});
+    rows = [...markup.matchAll(/<tr\b([^>]*)>([\s\S]*?)<\/tr>/g)].filter(m => /data-candidate=/.test(m[1])).map(m => {
+      const dataset = Object.fromEntries([...m[1].matchAll(/data-([a-z-]+)="([^"]*)"/g)].map(x =>
+        [x[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase()), x[2]]));
+      const part = (area, initial) => {
+        const item = {innerHTML: initial || ''};
+        return [area, item];
+      };
+      const cells = Object.fromEntries([
+        part('[data-review-status]', m[2].match(/<td data-review-status[^>]*>([\s\S]*?)<\/td>/)?.[1]),
+        part('[data-review-action]', m[2].match(/<span data-review-action[^>]*>([\s\S]*?)<\/span>/)?.[1]),
+      ]);
+      return {dataset, isConnected: true, querySelector: k => cells[k] || null};
+    });
+  }
   function element(selector) {
     if (elements.has(selector)) return elements.get(selector);
     let markup = '';
     const item = {disabled: false, className: '', dataset: {}, style: {},
       classList: {toggle() {}, add() {}, remove() {}}, matches: () => false,
-      get innerHTML() {return markup;}, set innerHTML(value) {markup = String(value);},
+      get innerHTML() {return markup;}, set innerHTML(value) {
+        markup = String(value);
+        if (selector === '#app') {rootWrites++; mountRows(markup);}
+      },
       get textContent() {return markup.replace(/<[^>]*>/g, '');},
       set textContent(value) {markup = String(value);},
     };
@@ -38,7 +60,7 @@ function harness() {
   const response = (data, status = 200) => ({status, ok: status >= 200 && status < 300, json: async () => data});
   const context = vm.createContext({
     AbortController, DOMException, URLSearchParams, Date, Promise,
-    document: {querySelector: element, querySelectorAll: () => [], hidden: false,
+    document: {querySelector: element, querySelectorAll: selector => selector === 'tr[data-candidate]' ? rows : [], hidden: false,
       body: {dataset: {}, classList: {toggle() {}}}, activeElement: element('active'), addEventListener() {}},
     window: {addEventListener() {}}, location: {hash: '#screen', search: '', replace(value) {this.hash = value;}},
     localStorage: {getItem: () => null, setItem() {}},
@@ -47,6 +69,7 @@ function harness() {
     clearTimeout(id) {timers.delete(id);}, setInterval() {return ++timerId;}, clearInterval() {},
     fetch(path, options = {}) {
       if ((options.method || 'GET') === 'GET') {
+        gets.push(path);
         if (!Object.hasOwn(base, path)) throw new Error('Unexpected offline GET: ' + path);
         return Promise.resolve(response(base[path]));
       }
@@ -57,9 +80,12 @@ function harness() {
   const run = source => vm.runInContext(source, context);
   run("page='screen';ACCT='paper';viewEpoch=1;viewAbort=new AbortController();toast=(message)=>fixtureToasts.push(String(message));");
   const flush = async () => {for (let n = 0; n < 40; n++) await Promise.resolve();};
-  const prepareButton = (label = '重试审核') => {const button = element('#fixtureButton'); button.textContent = label; return button;};
+  const prepareButton = (label = '重试审核') => {const button = element('#fixtureButton'); button.textContent = label; button.closest = selector => selector === 'tr[data-candidate]' ? rows[0] || null : null; return button;};
   const click = (retry = true) => run("toCommittee('sh603109',$('#fixtureButton')" + (retry ? ',64' : '') + ')');
-  return {run, flush, posts, element, errors, toasts, prepareButton, click,
+  return {run, flush, posts, gets, element, errors, toasts, prepareButton, click, failed, base,
+    row: () => rows[0], rootWrites: () => rootWrites,
+    list: run => {base['/api/committee?account=paper'] = [run];},
+    poll: async () => {await run('pageScreen(false)'); await flush();},
     respond(request, data, status = 200) {request.resolve(response(data, status));},
     async candidateMarkup() {await run('pageScreen(true)'); await flush(); return element('#app').innerHTML;},
     async errorMarkup() {run("page='committee';RUN_SIG='';"); await run('showRun(64)'); await flush(); return element('#cdetail').innerHTML;},
@@ -70,12 +96,16 @@ async function observe() {
   const h = harness();
   console.log('EXPLICIT_RETRY_BUTTON=' + (await h.candidateMarkup()).includes('重试审核'));
   console.log('ERROR_DETAIL_RETRY=' + (await h.errorMarkup()).includes('重试审核'));
-  h.run("page='screen';location.hash='#screen';CUR_RUN=null;"); h.prepareButton();
+  h.run("page='screen';location.hash='#screen';CUR_RUN=null;"); await h.candidateMarkup(); h.prepareButton();
+  const writes = h.rootWrites();
   const operations = [h.click(), h.click()]; await h.flush();
   console.log('DUPLICATE_POSTS=' + h.posts.length);
   console.log('REQUEST_PATH=' + (h.posts[0]?.path || 'none'));
   for (const request of h.posts) h.respond(request, {started: true, run_id: 74, status: 'running'});
   await Promise.all(operations); await h.flush();
+  console.log('AFTER_RETRY_ROUTE=' + String(h.run('location.hash')).replace(/^#/, ''));
+  console.log('AFTER_RETRY_ROOT_REWRITES=' + (h.rootWrites() - writes));
+  console.log('INLINE_PROGRESS_LINK=' + !!h.row()?.querySelector('[data-review-action]')?.innerHTML.includes('viewCommittee(74)'));
 }
 
 async function suite() {
@@ -93,16 +123,25 @@ async function suite() {
     console.log('ERROR_ROW_AND_DETAIL_RETRY_BUTTONS=true');
   }
   {
-    const h = harness(); h.prepareButton();
+    const h = harness(); await h.candidateMarkup(); h.prepareButton();
+    const writes = h.rootWrites(), row = h.row();
     const first = h.click(), second = h.click(); await h.flush();
     assert.equal(h.posts.length, 1, 'double clicking same row must not submit two requests');
     assert.equal(h.posts[0].path, '/api/committee/retry');
     assert.deepEqual(JSON.parse(h.posts[0].options.body), {run_id: 64, account: 'paper'});
     h.respond(h.posts[0], {started: true, run_id: 74, status: 'running'});
     await Promise.all([first, second]); await h.flush();
-    assert.equal(h.run('CUR_RUN'), 74);
-    assert.match(h.run('location.hash'), /committee$/);
-    console.log('RETRY_SINGLE_POST_AND_NEW_RUN_NAVIGATION=true');
+    assert.equal(h.run('CUR_RUN'), null); assert.equal(h.run('location.hash'), '#screen');
+    assert.equal(h.rootWrites(), writes, 'do not replace table or reset its scroll on retry');
+    assert.equal(h.row(), row); assert.equal(row.dataset.runId, '74');
+    assert.match(row.querySelector('[data-review-status]').innerHTML, /开会中/);
+    const action = row.querySelector('[data-review-action]').innerHTML;
+    assert.match(action, /查看进度/); assert.doesNotMatch(action, /重试审核/);
+    // Execute the actual action rendered into this row.
+    h.run(action.match(/onclick="([^"]+)"/)[1]);
+    assert.equal(h.run('CUR_RUN'), 74); assert.match(h.run('location.hash'), /committee$/);
+    assert.equal(h.posts.length, 1, 'opening progress must not submit another review');
+    console.log('RETRY_STAYS_INLINE_UNTIL_EXPLICIT_DETAILS=true');
   }
   {
     const h = harness(); await h.errorMarkup(); h.prepareButton();
@@ -116,7 +155,7 @@ async function suite() {
     console.log('DETAIL_RETRY_DISPLAYS_NEW_PROGRESS=true');
   }
   {
-    const h = harness(); const button = h.prepareButton();
+    const h = harness(); await h.candidateMarkup(); const button = h.prepareButton();
     const operation = h.click(); await h.flush();
     h.posts[0].reject(new Error('fixture failed <img src=x>'));
     await operation; await h.flush();
@@ -125,21 +164,22 @@ async function suite() {
     assert.ok(h.toasts.every(message => !message.includes('<img src=x>')), 'error text escaped');
     const retry = h.click(); await h.flush(); assert.equal(h.posts.length, 2, 'failed request permits retry');
     h.respond(h.posts[1], {started: true, run_id: 75, status: 'running'});
-    await retry; assert.equal(h.run('CUR_RUN'), 75);
+    await retry; assert.equal(h.run('CUR_RUN'), null); assert.equal(h.row().dataset.runId, '75');
     console.log('FAILURE_RESTORES_LABEL_AND_ALLOWS_RETRY=true');
   }
   {
-    const h = harness(); h.prepareButton();
+    const h = harness(); await h.candidateMarkup(); h.prepareButton();
     const operation = h.click(); await h.flush();
     h.respond(h.posts[0], {started: false, run_id: 74, status: 'approved'});
     await operation; await h.flush();
-    assert.equal(h.run('CUR_RUN'), 74);
+    assert.equal(h.run('CUR_RUN'), null); assert.equal(h.run('location.hash'), '#screen');
+    assert.match(h.row().querySelector('[data-review-status]').innerHTML, /通过/);
     assert.ok(h.toasts.length > 0);
     assert.ok(h.toasts.every(message => !/正在开会|已开会/.test(message)), 'completed existing retry is not running');
     console.log('COMPLETED_RETRY_HAS_ACCURATE_STATUS=true');
   }
   for (const change of ['navigation', 'account']) {
-    const h = harness(); h.prepareButton();
+    const h = harness(); await h.candidateMarkup(); h.prepareButton();
     const operation = h.click(); await h.flush();
     h.run(change === 'navigation'
       ? "page='feed';viewEpoch++;CUR_RUN=900;location.hash='#feed';"
@@ -153,13 +193,41 @@ async function suite() {
   }
   console.log('STALE_NAVIGATION_AND_ACCOUNT_RESPONSES_IGNORED=true');
   {
-    const h = harness(); h.prepareButton('加急审核');
+    const h = harness(); await h.candidateMarkup(); h.prepareButton('加急审核');
     const operation = h.click(false); await h.flush();
     assert.equal(h.posts[0].path, '/api/committee/run');
     assert.deepEqual(JSON.parse(h.posts[0].options.body), {symbol: 'sh603109', account: 'paper'});
     h.respond(h.posts[0], {started: true, run_id: 74}); await operation;
-    assert.equal(h.run('CUR_RUN'), 74);
+    assert.equal(h.run('CUR_RUN'), null); assert.equal(h.run('location.hash'), '#screen');
+    assert.match(h.row().querySelector('[data-review-action]').innerHTML, /viewCommittee\(74\)/);
     console.log('ORDINARY_COMMITTEE_ENTRY_PRESERVED=true');
+  }
+  {
+    // The POST receipt immediately followed by a stale list response must not resurrect
+    // the original failed meeting. A newer terminal record settles only this row.
+    const h = harness(); await h.candidateMarkup(); h.prepareButton();
+    const writes = h.rootWrites(), startGets = h.gets.length;
+    const send = h.click(); await h.flush();
+    h.respond(h.posts[0], {started: true, run_id: 74, status: 'running'}); await send;
+    await h.poll(); // list still contains old failed #64
+    const row = h.row(); assert.equal(row.dataset.runId, '74'); assert.equal(row.dataset.runStatus, 'running');
+    h.list({...h.failed, id:74, status:'error'}); await h.poll();
+    assert.equal(row.dataset.runStatus, 'error');
+    assert.match(row.querySelector('[data-review-action]').innerHTML, /toCommittee\('sh603109',this,74\)/);
+    assert.equal(h.rootWrites(), writes); assert.equal(h.run('location.hash'), '#screen');
+    assert.deepEqual(h.gets.slice(startGets), ['/api/committee?account=paper','/api/committee?account=paper']);
+    await h.poll(); assert.equal(h.gets.length, startGets + 2, 'idle rows need no polling requests');
+    console.log('POLL_UPDATES_ONLY_RUNNING_ROW_AND_RETRIES_NEW_ID=true');
+  }
+  {
+    const h = harness(); await h.candidateMarkup(); h.prepareButton();
+    const send = h.click(); await h.flush();
+    h.respond(h.posts[0], {started:false, run_id:74, status:'rejected'}); await send;
+    h.list({...h.failed, id:74, status:'running'}); await h.poll();
+    assert.equal(h.row().dataset.runStatus, 'rejected', 'older read cannot undo final receipt');
+    h.list({...h.failed, id:74, status:'rejected', watch:{kind:'pullback',status:'active',entry:15.65}});
+    await h.poll(); assert.match(h.row().querySelector('[data-review-status]').innerHTML, /等回踩 15\.650/);
+    console.log('EXISTING_TERMINAL_RECEIPT_RECONCILES_WITH_WATCH=true');
   }
   console.log('ALL_COMMITTEE_RETRY_UI_ASSERTIONS_PASSED=true');
 }

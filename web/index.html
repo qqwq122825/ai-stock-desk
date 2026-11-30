@@ -286,7 +286,7 @@ async function api(path,opt={}){
     const j=await r.json().catch(()=>({error:'响应解析失败'}));
     if(scoped&&epoch!==viewEpoch)throw new DOMException('页面已切换','AbortError');
     if(r.status==401&&j.login){location.href='/login';throw new Error('需要登录')}
-    if(!r.ok){toast('❌ '+(j.error||r.status));throw new Error(j.error||String(r.status))}
+    if(!r.ok){if(!opt.quiet)toast('❌ '+esc(j.error||r.status));throw new Error(j.error||String(r.status))}
     return j;
   };
   if(!opt.timeoutMs&&!opt.signal)return request(viewSignal);
@@ -685,11 +685,44 @@ function viewCommittee(id){
   if(page==='committee')pageCommittee(true).catch(e=>toast('❌ '+esc(e.message||'加载失败')));
   else go('committee');
 }
+// Candidate actions update only the two review cells. The route owns the polling timer.
+const candidateWrites=new Set(),candidateReceipts=new Map();
+const candidateRows=()=>Array.from(document.querySelectorAll('tr[data-candidate]'));
+function paintCandidateReview(row,run){
+  row.dataset.runId=String(run.id);row.dataset.runStatus=run.status;
+  const state=row.querySelector('[data-review-status]'),action=row.querySelector('[data-review-action]');
+  if(row.dataset.held!=='1')state.innerHTML=RUN_ST(run);
+  action.innerHTML=committeeAction(row.dataset.candidate,run);
+}
+function reconcileReview(receipt,server){
+  if(!receipt)return server;
+  if(!server||server.id<receipt.id)return receipt;
+  if(server.id==receipt.id&&server.status==='running'&&receipt.status!=='running')return receipt;
+  return server;
+}
+async function refreshCandidateReviews(){
+  const epoch=viewEpoch,acct=ACCT;
+  const busy=candidateRows().filter(row=>row.dataset.runStatus==='running'||row.dataset.reviewDetail==='pending');
+  if(!busy.length)return;
+  const runs=await api('/api/committee?account='+acct,{quiet:true,timeoutMs:10000});
+  if(page!=='screen'||epoch!==viewEpoch||acct!==ACCT)return;
+  for(const row of busy){
+    const symbol=row.dataset.candidate,r=runs.find(x=>x.symbol===symbol);
+    if(row.isConnected===false||!r||r.id<Number(row.dataset.runId)||candidateWrites.has(symbol))continue;
+    if(reconcileReview(candidateReceipts.get(symbol),r)!==r)continue;
+    if(r.id==row.dataset.runId&&r.status===row.dataset.runStatus&&row.dataset.reviewDetail!=='pending')continue;
+    paintCandidateReview(row,r);delete row.dataset.reviewDetail;candidateReceipts.set(symbol,r);
+  }
+}
 async function pageScreen(first){
+  if(!first)return refreshCandidateReviews();
   const epoch=viewEpoch;
   const [s,runs,ov]=await Promise.all([api('/api/screen?account='+ACCT),api('/api/committee?account='+ACCT).catch(()=>[]),api('/api/overview').catch(()=>null)]);
   const L=s.latest,held=new Set(ov?ov.accounts[ACCT].positions.map(p=>p.symbol):[]),last={};
   runs.forEach(r=>{if(!last[r.symbol])last[r.symbol]=r});
+  for(const [symbol,receipt] of candidateReceipts){
+    last[symbol]=reconcileReview(receipt,last[symbol]);candidateReceipts.set(symbol,last[symbol]);
+  }
   const prog=c=>held.has(c.symbol)?'<span class="tag ok">已持有</span>':last[c.symbol]?RUN_ST(last[c.symbol]):'<span class="tag">未审核</span>';
   const MOM=(L&&L.stats&&L.stats.style)=='momentum';
   $app('screen').innerHTML=`<div class="hint">${ACCT=='paper'?'<b>AI 今日选股 · 模拟盘专用</b>：每个交易日 15:05 自动选股，前 10 名（分够的）自动送委员会，通过的由 AI 择机买入模拟盘。想加快某只的审核可以点「加急审核」。'
@@ -700,10 +733,10 @@ async function pageScreen(first){
    :'全A+ETF → 交易权限/ST/停牌/次新/成交额/一手买得起 → 日K打分（趋势/位置/动量/量能/板块/波动/追高惩罚）→ 前40补充5日主力资金和公告风险 → Top20'}</small></div>
    <div id="sbox">${screenBox(s,L)}</div></div></div>
   <div id="emo" style="margin-bottom:14px"></div>
-  <div class="card"><h3>${ACCT=='paper'?'🎯 AI 候选池':'◆ 实盘候选池'} <span class="mute r">${L?'选于 '+L.ts+' · ':''}右侧是每只股票走到了哪一步</span></h3><div class="mute">出错项可点「重试审核」，提交后查看新会议进度；保留原记录，只重新审核、不直接下单，会产生模型用量。</div><div class="scroll"><table><tr><th>#</th><th>股票</th><th>行业</th><th class="n">得分</th><th class="n">现价</th><th class="n">涨幅</th><th>打分理由</th><th>进度</th><th></th></tr>
-  ${L?L.candidates.map(c=>`<tr><td>${c.rank}</td><td><a href="javascript:openStock('${c.symbol}')">${esc(c.name)}</a> <small class="mute">${c.symbol}</small></td><td>${esc(c.industry)}</td>
+  <div class="card"><h3>${ACCT=='paper'?'🎯 AI 候选池':'◆ 实盘候选池'} <span class="mute r">${L?'选于 '+L.ts+' · ':''}右侧是每只股票走到了哪一步</span></h3><div class="mute">点「重试审核」后留在本页，进度在原行更新；想看会议详情再点「查看进度」；保留原记录，只重新审核、不直接下单，会产生模型用量。</div><div class="scroll"><table><tr><th>#</th><th>股票</th><th>行业</th><th class="n">得分</th><th class="n">现价</th><th class="n">涨幅</th><th>打分理由</th><th>进度</th><th></th></tr>
+  ${L?L.candidates.map(c=>`<tr data-candidate="${esc(c.symbol)}" data-held="${held.has(c.symbol)?1:0}" ${last[c.symbol]?.needsDetail?'data-review-detail="pending"':''} data-run-id="${Number(last[c.symbol]?.id)||0}" data-run-status="${esc(last[c.symbol]?.status||'')}"><td>${c.rank}</td><td><a href="javascript:openStock('${c.symbol}')">${esc(c.name)}</a> <small class="mute">${c.symbol}</small></td><td>${esc(c.industry)}</td>
    <td class="n acc">${f2(c.score,1)}</td><td class="n">${f2(c.price,2)}</td><td class="n ${pc(c.pct)}">${sg(c.pct)}%</td><td style="white-space:normal;min-width:320px"><small>${(c.reasons||[]).map(esc).join('、')}</small></td>
-   <td>${prog(c)}</td><td>${committeeAction(c.symbol,last[c.symbol])} <button class="sm" onclick="quickWatch('${c.symbol}')">+自选</button></td></tr>`).join('')
+   <td data-review-status aria-live="polite">${prog(c)}</td><td><span data-review-action>${committeeAction(c.symbol,last[c.symbol])}</span> <button class="sm" onclick="quickWatch('${c.symbol}')">+自选</button></td></tr>`).join('')
    :`<tr><td colspan=9 class="empty">${ACCT=='paper'?'还没有选股结果，点"立即选股"':'实盘还没选过股。先在「持仓对账」录入资金，再点"立即选股"'}</td></tr>`}</table></div></div>`;
   // 大盘状态单独加载，接口慢也不挡住页面
   loadRegime(epoch);
@@ -742,10 +775,27 @@ async function quickWatch(s){const r=await post('/api/watchlist',{symbol:s,note:
 async function toCommittee(s,btn,retryRunId=null){
   if(btn&&btn.disabled)return;
   const account=ACCT,epoch=viewEpoch,label=btn?btn.textContent:'';
+  const inline=page==='screen';
+  if(inline&&candidateWrites.has(s))return;
+  if(inline)candidateWrites.add(s);
   if(btn){btn.disabled=true;btn.textContent='送审中…'}
   try{
-    const r=retryRunId===null?await post('/api/committee/run',{symbol:s,account}):await post('/api/committee/retry',{run_id:retryRunId,account});
+    const retry=retryRunId!==null;
+    const r=await api(retry?'/api/committee/retry':'/api/committee/run',{method:'POST',quiet:true,
+      body:retry?{run_id:retryRunId,account}:{symbol:s,account}});
     if(account!==ACCT||epoch!==viewEpoch)return;
+    if(inline){
+      if(!Number.isSafeInteger(r.run_id)||r.run_id<1)throw new Error('服务器未返回有效会议编号，请刷新候选池核对');
+      const run={id:r.run_id,status:r.status||'running',needsDetail:!!r.status&&r.status!=='running'};
+      candidateReceipts.set(s,run);
+      const row=candidateRows().find(x=>x.dataset.candidate===s);
+      if(row){
+        paintCandidateReview(row,run);
+        if(run.needsDetail)row.dataset.reviewDetail='pending';else delete row.dataset.reviewDetail;
+      }
+      toast(run.status==='running'?`委员会 #${run.id} 正在审核，可在原行查看进度`:`已更新为会议 #${run.id} 的结果`);
+      return;
+    }
     toast(r.started?`已提交委员会 #${r.run_id}，正在打开进度；如再次失败，详情会显示原因并可重试。`
       :(!r.status||r.status==='running')?`这只股票正在开会（#${r.run_id}），不重复提交，带你看进度`
       :`已有较新的会议 #${r.run_id}，已打开实际结果；若仍出错，可对这条新记录重试。`);
@@ -753,7 +803,7 @@ async function toCommittee(s,btn,retryRunId=null){
   }catch(e){
     if(account!==ACCT||epoch!==viewEpoch)return;
     if(!/登录/.test(e.message))toast('❌ '+esc(e.message||'失败')+'<br><small>没开内置大模型时，可让外部 AI 执行：python3 agent_cli.py committee start '+s+'</small>');
-  }finally{if(btn){btn.disabled=false;btn.textContent=label}}}
+  }finally{if(inline&&viewEpoch===epoch)candidateWrites.delete(s);if(btn){btn.disabled=false;btn.textContent=label}}}
 
 // ---------- 委员会 ----------
 const RN={technical:'技术',capital:'资金',news:'消息',fundamental:'基本面',sentiment:'情绪题材',bull:'多头',bear:'空头',research_manager:'研究主管',trader:'交易员',risk:'风控官',pm:'组合经理'};
@@ -1100,7 +1150,7 @@ async function setLivePos(){await post('/api/accounts/live/set',{positions:[{sym
 
 // ---------- 路由 ----------
 const PAGES={cockpit:[pageCockpit,10000],book:[pageBook,15000],desk:[pageDesk,8000],ledger:[pageLedger,0],feed:[pageFeed,15000],
-  watch:[pageWatch,3000],screen:[pageScreen,0],committee:[pageCommittee,3000],rules:[pageRules,0],strategies:[pageStrategies,0],
+  watch:[pageWatch,3000],screen:[pageScreen,5000],committee:[pageCommittee,3000],rules:[pageRules,0],strategies:[pageStrategies,0],
   backtest:[pageBacktest,0],ai:[pageAI,30000],orders:[pageOrders,8000],settings:[pageSettings,0]};
 const KEEP=['watch','cockpit','desk'];   // 这些页面局部刷新，不销毁图表
 async function render(first){
@@ -1117,6 +1167,7 @@ function route(){
   // 属于另一个模式的页面 → 回到当前模式首页（每个页面只为一个模式服务）
   const other=ACCT=='paper'?'live':'paper';
   if(MODE_PAGES[other].includes(p)&&!MODE_PAGES[ACCT].includes(p)){location.replace('#'+home);return}
+  candidateWrites.clear();candidateReceipts.clear();
   const epoch=++viewEpoch;viewAbort.abort();viewAbort=new AbortController();
   page=p;applyMode();document.querySelectorAll('.tools').forEach(x=>x.classList.remove('open'));
   charts.forEach(c=>c.dispose());charts=[];clearInterval(timer);
