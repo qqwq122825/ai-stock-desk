@@ -821,9 +821,9 @@ async function pageCommittee(first){
     <div class="card"><h3>委员会会议</h3><div class="list" id="clist"></div></div></div>`;
     LIST_SIG='';RUN_SIG='';
   }
-  const sig=JSON.stringify(rs.map(r=>[r.id,r.status,CUR_RUN]));
+  const sig=JSON.stringify(rs.map(r=>[r.id,r.status,r.independent_review?.id,CUR_RUN]));
   if(sig!==LIST_SIG){LIST_SIG=sig;
-    $('#clist').innerHTML=rs.map(r=>`<div class="click" style="cursor:pointer;${r.id==CUR_RUN?'border-left:3px solid var(--accent);padding-left:8px':''}" onclick="CUR_RUN=${r.id};LIST_SIG='';showRun(${r.id})"><b>#${r.id}</b> ${esc(r.name)} <small class="mute">${r.symbol}</small> ${RUN_ST(r)}
+    $('#clist').innerHTML=rs.map(r=>`<div class="click" style="cursor:pointer;${r.id==CUR_RUN?'border-left:3px solid var(--accent);padding-left:8px':''}" onclick="CUR_RUN=${r.id};LIST_SIG='';showRun(${r.id})"><b>#${r.id}</b> ${esc(r.name)} <small class="mute">${r.symbol}</small> ${RUN_ST(r)} ${r.independent_review?'<span class="tag">独立复核：'+esc(INDEPENDENT_LABELS[r.independent_review.status]||'未知')+'</span>':''}
      <br><small class="mute">${r.ts_str} · ${r.mode=='builtin'?'内置模型':'外部AI'} · ${esc(r.trigger||'')}${r.confidence!=null?' · 置信度 '+f2(r.confidence):''}</small></div>`).join('')||'<div class="empty">还没有会议</div>'}
   if(!CUR_RUN&&rs[0])CUR_RUN=rs[0].id;
   const cur=rs.find(r=>r.id==CUR_RUN);
@@ -837,9 +837,37 @@ function runProgress(r){const p=r.progress;if(!p)return '<div class="mute">进�
    <div style="height:6px;background:var(--panel2);border-radius:3px;margin:8px 0"><div style="width:${pct}%;height:100%;background:var(--blue);border-radius:3px;transition:width .6s"></div></div>
    <div class="row" style="gap:4px">${steps.map((s,i)=>`<span class="tag" style="${i+1<p.step?'color:var(--down);border-color:#1fbf7555':i+1==p.step?'color:var(--blue);border-color:var(--blue)':''}">${i+1<p.step?'✓ ':''}${s}</span>`).join('')}</div>
    <div class="mute" style="margin-top:6px"><small>每位成员发言后会立刻出现在下面。可以离开此页面，结束后推送微信。</small></div></div>`}
+const INDEPENDENT_LABELS={observe:'继续观察',not_passed:'不通过'};
+const INDEPENDENT_RUNS=new Map(),INDEPENDENT_PENDING=new Map();
+function independentReviewForm(r){
+  if(ACCT!=='paper'||r.account!=='paper'||r.status!=='error')return '';
+  INDEPENDENT_RUNS.set(r.id,r);
+  return `<section class="order" aria-label="独立复核"><h3>独立复核</h3><p class="mute">仅供展示，保留原委员会状态、错误和意见。继续观察不会创建到价盯单，也不提供交易许可。</p>
+    ${(r.independent_reviews||[]).map(x=>`<p><b>${esc(INDEPENDENT_LABELS[x.status]||'未知状态')}</b> · ${esc(x.conclusion)}<br><small>记录 #${x.id} · ${esc(new Date(x.created_at*1000).toLocaleString())} · ${esc(x.actor)}</small></p>`).join('')}
+    <label>复核状态 <select id="independent-status"><option value="">请选择</option><option value="observe">继续观察</option><option value="not_passed">不通过</option></select></label>
+    <label>简短结论 <textarea id="independent-conclusion" maxlength="500"></textarea></label>
+    <button onclick="saveIndependentReview(${r.id},this)">保存独立复核</button></section>`;
+}
+async function saveIndependentReview(id,button){
+  const r=INDEPENDENT_RUNS.get(id);
+  if(button.disabled||page!=='committee'||ACCT!=='paper'||r?.account!=='paper'||r.status!=='error'||CUR_RUN!==id)return;
+  const state=$('#independent-status').value,conclusion=$('#independent-conclusion').value.trim();
+  if(!Object.hasOwn(INDEPENDENT_LABELS,state)||!conclusion||conclusion.length>500){toast('请选择状态并填写 1–500 字结论。');return}
+  if(!window.confirm('确认保存独立复核？原会议仍为失败；此记录仅供展示，不触发模型、观察盯单或交易。'))return;
+  const body={account:'paper',run_id:id,symbol:r.symbol,run_ts:r.ts,status:state,conclusion,previous_id:r.independent_review?.id||0};
+  const signature=JSON.stringify(body);let pending=INDEPENDENT_PENDING.get(id);
+  if(pending?.signature!==signature){pending={signature,body:{...body,request_id:crypto.randomUUID()}};INDEPENDENT_PENDING.set(id,pending)}
+  button.disabled=true;const epoch=viewEpoch;
+  try{
+    await api('/api/committee/independent-review',{method:'POST',quiet:true,body:pending.body});
+    INDEPENDENT_PENDING.delete(id);
+    if(epoch===viewEpoch&&page==='committee'&&ACCT==='paper'&&CUR_RUN===id){RUN_SIG='';LIST_SIG='';await showRun(id);toast('独立复核已保存。')}
+  }catch(e){if(epoch===viewEpoch&&page==='committee'&&ACCT==='paper'&&CUR_RUN===id)toast(esc(e.message||'未确认保存结果')+'；请重新读取核实，相同请求不会重复记录。')}
+  finally{button.disabled=false}
+}
 async function showRun(id){const r=await api('/api/committee/'+id);const f=r.final||{};
   CUR_RUN=id;
-  const sig=JSON.stringify([r.id,r.status,r.opinions.length]);
+  const sig=JSON.stringify([r.id,r.status,r.opinions.length,r.independent_review?.id]);
   const box=$('#cdetail');if(!box)return;
   if(sig===RUN_SIG){if(r.progress&&$('#cprog'))$('#cprog').innerHTML=runProgress(r);return}   // 没有新发言：只刷新进度条，不重绘、不跳动
   RUN_SIG=sig;
@@ -857,7 +885,7 @@ async function showRun(id){const r=await api('/api/committee/'+id);const f=r.fin
    ${(f.gate_notes||[]).length?'<div class="up"><small>'+f.gate_notes.map(esc).join('；')+'</small></div>':''}</div>`
    :(r.status==='error'||r.error?'<div class="order"><b class="up">会议出错：</b>'+esc(r.error||'审核未完成')+(r.status==='error'?'<div style="margin-top:10px">'+committeeAction(r.symbol,r)+' <small class="mute">重新审核会产生模型用量；保留本次记录，不直接下单。</small></div>':'')+'</div>':r.status=='running'?'<div id="cprog">'+runProgress(r)+'</div>'
    :r.status=='external'?'<div class="mute">外部 AI 正在逐个角色提交意见…</div>':'')}
-  ${r.opinions.filter(o=>o.role!='pm').map(op).join('')}`;
+  ${independentReviewForm(r)}${r.opinions.filter(o=>o.role!='pm').map(op).join('')}`;
 }
 
 // ---------- 规则 ----------

@@ -1,6 +1,6 @@
 <script setup>
 import {ref, computed, watch, onMounted, onBeforeUnmount} from 'vue'
-import {liveApi,canRetry,createRetryGate,mergedReviews,newestBySymbol,reviewState,isActive} from '../live-api.js'
+import {liveApi,canRetry,createRetryGate,mergedReviews,newestBySymbol,reviewState,isActive,independentLabels} from '../live-api.js'
 import {createReadResource} from '../resource.js'
 import ReviewStatus from './ReviewStatus.vue'
 import LiveDetails from './LiveDetails.vue'
@@ -107,11 +107,11 @@ onBeforeUnmount(()=>{alive=false;stopRead?.();clearInterval(timer);cancel();post
           <td class="rank">{{page==='screen'?originalRank.get(item.symbol):'#'+item.id}}</td>
           <td><strong>{{item.name || item.symbol}}</strong><small class="symbol">{{item.symbol}} {{item.industry}}</small><div v-if="page==='screen'" class="stock-reasons">{{item.reasons?.slice(0,3).join(' · ')}}</div></td>
           <td class="small-cut">{{page==='screen'?(item.score ?? '—'):(item.ts_str || '刚刚提交')}}</td>
-          <td><ReviewStatus v-if="latest.has(item.symbol)" :status="reviewState(latest.get(item.symbol))"/><span v-else class="pill muted">未见近期审核</span><small v-if="queuedForBatch(item.symbol)" class="symbol" title="该账户、该批次的检查点尚未完成这只股票；探测成功才会继续。">本批待恢复</small><small v-if="latest.get(item.symbol)?.watch?.status==='active' && latest.get(item.symbol).watch.entry!=null" class="symbol">观察价 {{latest.get(item.symbol).watch.entry}}</small></td>
+          <td><small v-if="latest.get(item.symbol)?.independent_review" class="symbol">独立复核：{{independentLabels[latest.get(item.symbol).independent_review.status]}}</small><ReviewStatus v-if="latest.has(item.symbol)" :status="reviewState(latest.get(item.symbol))"/><span v-else class="pill muted">未见近期审核</span><small v-if="queuedForBatch(item.symbol)" class="symbol" title="该账户、该批次的检查点尚未完成这只股票；探测成功才会继续。">本批待恢复</small><small v-if="latest.get(item.symbol)?.watch?.status==='active' && latest.get(item.symbol).watch.entry!=null" class="symbol">观察价 {{latest.get(item.symbol).watch.entry}}</small></td>
           <td class="action"><div class="live-actions"><button v-if="canRetry(account,latest.get(item.symbol))" type="button" class="reload" :disabled="!!error || loading || feesPending.has(latest.get(item.symbol).id) || uncertain.has(latest.get(item.symbol).id)" @click.stop="retry(latest.get(item.symbol))">{{feesPending.has(latest.get(item.symbol).id)?'提交中…':'重试审核'}}</button>
           <button v-if="latest.has(item.symbol)" type="button" class="link" :aria-expanded="expanded===item.symbol" @click.stop="toggle(item.symbol)">{{expanded===item.symbol?'收起':'查看详情'}}</button><span v-else>—</span></div></td>
         </tr>
-        <tr v-if="expanded===item.symbol && detailRow" class="subrow"><td colspan="5"><div v-if="page==='reviews'" class="sublinks"><span>会议记录</span><button v-for="r in all.filter(x=>x.symbol===item.symbol)" :key="r.id" type="button" class="link" :aria-pressed="detailRow.id===r.id" @click="historyId=r.id">#{{r.id}}</button></div><LiveDetails :account="account" :run="detailRow"/></td></tr>
+        <tr v-if="expanded===item.symbol && detailRow" class="subrow"><td colspan="5"><div v-if="page==='reviews'" class="sublinks"><span>会议记录</span><button v-for="r in all.filter(x=>x.symbol===item.symbol)" :key="r.id" type="button" class="link" :aria-pressed="detailRow.id===r.id" @click="historyId=r.id">#{{r.id}}</button></div><LiveDetails :account="account" :run="detailRow" @review-saved="refreshReviews()"/></td></tr>
         </template></tbody></table></div>
     </template>
     <template v-if="value && page==='holdings'">

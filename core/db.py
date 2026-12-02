@@ -56,6 +56,11 @@ CREATE TABLE IF NOT EXISTS committee_runs(
 CREATE TABLE IF NOT EXISTS committee_opinions(
   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, role TEXT, round INTEGER, ts REAL,
   stance TEXT, score REAL, confidence REAL, summary TEXT, content TEXT);
+CREATE TABLE IF NOT EXISTS committee_independent_reviews(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL, created_at REAL NOT NULL,
+  status TEXT NOT NULL, conclusion TEXT NOT NULL, actor TEXT NOT NULL,
+  request_id TEXT NOT NULL UNIQUE, previous_id INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_independent_run ON committee_independent_reviews(run_id, id);
 CREATE TABLE IF NOT EXISTS plans(
   id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT, symbol TEXT, name TEXT, run_id INTEGER,
   created_at REAL, updated_at REAL, status TEXT, entry_price REAL, stop_loss REAL, target REAL,

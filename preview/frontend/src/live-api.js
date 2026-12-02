@@ -14,6 +14,8 @@ export function reviewState(r) {
 }
 export const canRetry = (account, r) => account === 'paper' && accountOf(r) === 'paper' &&
   r?.status === 'error' && r.watch?.status !== 'active' && r.decision !== 'wait' && validId(r.id)
+export const canRecordReview = (account,r) => account==='paper' && r?.account==='paper' && r.status==='error' && validId(r.id)
+export const independentLabels = {observe:'继续观察',not_passed:'不通过'}
 export function explainFailure(raw) {
   const s=String(raw || '')
   if (/402|余额|insufficient|billing|payment/i.test(s)) return '模型服务提示额度或余额不足，请检查账户后再试。'
@@ -77,6 +79,16 @@ export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return
   }
   return {
     reviews,
+    async recordReview(a,r,body,s){
+      if(!canRecordReview(a,r) || !Object.hasOwn(independentLabels,body.status) ||
+          typeof body.conclusion!=='string' || !body.conclusion.trim() || body.conclusion.trim().length>500 ||
+          body.run_id!==r.id || body.symbol!==r.symbol || body.run_ts!==r.ts || body.account!==a)
+        throw new Error('仅能记录失败模拟盘会议的独立复核，请核对状态与结论。')
+      const result=await request('/api/committee/independent-review',s,body)
+      if(result?.run_id!==r.id || result.request_id!==body.request_id || !Object.hasOwn(independentLabels,result.status))
+        throw new Error('复核回执不匹配，请重新读取后核实。')
+      return result
+    },
     async usage(signal){return readUsageSummary(await request('/api/llm/usage',signal))},
     async read(page,a,s){
       checkAccount(a)

@@ -4,6 +4,8 @@
 零第三方依赖（Python 3.9+ 标准库）。
 """
 import argparse
+import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -29,6 +31,7 @@ V2_ASSETS = {
 log = logging.getLogger("app")
 MONITOR = None
 ROUTES = []
+REQUEST_ACTOR = contextvars.ContextVar("request_actor", default=None)
 
 
 def route(method, pattern):
@@ -507,7 +510,12 @@ def api_committee_list(q, body):
     for w in db.all("SELECT run_id,status,entry,kind,expires_at,rerun_id FROM entry_watch WHERE run_id IN (%s)"
                     % ",".join("?" for _ in run_ids), run_ids):
         ws[w["run_id"]] = w
+    annotations = {r["run_id"]: r for r in db.all(
+        "SELECT * FROM committee_independent_reviews WHERE id IN "
+        "(SELECT MAX(id) FROM committee_independent_reviews WHERE run_id IN (%s) GROUP BY run_id)"
+        % ",".join("?" for _ in run_ids), run_ids)}
     for r in rows:
+        r["independent_review"] = annotations.get(r["id"])
         w = ws.get(r["id"])
         if w:
             r["watch"] = {"status": w["status"], "entry": w["entry"], "kind": w["kind"], "rerun_id": w["rerun_id"]}
@@ -520,7 +528,16 @@ def api_committee_get(q, body, rid):
     r = committee.get_run(int(rid))
     if not r:
         raise ApiError("没有这个会议", 404)
+    from core import independent_review
+    r["independent_reviews"] = independent_review.history(r["id"])
+    r["independent_review"] = next(iter(r["independent_reviews"]), None)
     return fmt_rows([r])[0]
+
+
+@route("POST", "/api/committee/independent-review")
+def api_committee_independent_review(q, body):
+    from core import independent_review
+    return independent_review.record(body, REQUEST_ACTOR.get())
 
 
 @route("POST", "/api/committee/run")
@@ -659,6 +676,12 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         if self._auth(method, u):
             return
+        if method == "POST" and u.path == "/api/committee/independent-review":
+            origin = self.headers.get("Origin")
+            if ((origin and urlparse(origin).netloc != self.headers.get("Host"))
+                    or self.headers.get("Sec-Fetch-Site") == "cross-site"
+                    or self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json"):
+                return self._send(403, {"error": "请从本站已登录的复核表单提交 JSON"})
         if self._is_v2(u.path):
             return self._serve_v2(method, u.path)
         if not u.path.startswith("/api/"):
@@ -685,6 +708,8 @@ class Handler(BaseHTTPRequestHandler):
         for m, rx, fn in ROUTES:
             mm = rx.match(u.path)
             if m == method and mm:
+                actor_token = REQUEST_ACTOR.set("web-session:" + hashlib.sha256(
+                    self.headers.get("Cookie", "").encode()).hexdigest()[:16])
                 try:
                     return self._send(200, fn(q, body, **mm.groupdict()))
                 except (ApiError,) as e:
@@ -694,6 +719,8 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     log.error("API 错误 %s\n%s", u.path, traceback.format_exc())
                     return self._send(500, {"error": str(e)})
+                finally:
+                    REQUEST_ACTOR.reset(actor_token)
         self._send(404, {"error": "not found"})
 
     def do_GET(self):
