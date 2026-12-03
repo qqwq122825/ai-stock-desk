@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "mode": "prepare_only",
+  "site": "gp.jk92.cc",
+  "repository": "qqwq122825/ai-stock-desk",
+  "ref": "refs/heads/main",
+  "sha": "0000000000000000000000000000000000000000",
+  "release_id": "example-not-approved",
+  "activation": "disabled"
+}
