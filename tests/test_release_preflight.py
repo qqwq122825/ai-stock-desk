@@ -24,9 +24,17 @@ def manifest():
 
 def evidence(digest):
     runtime = dict(revision='2'*40, backend='mysql', data_path='/fixture/private-data',
+                   entry_path='/fixture/actual-code/app.py', code_root='/fixture/actual-code',
                    startup=dict(host='127.0.0.1', port=18686, monitor_enabled=True))
-    return dict(schema_version=1, kind='offline_fixture', manifest_sha256=digest, runtime=runtime,
-                rollback=dict(runtime=copy.deepcopy(runtime), rehearsed=True),
+    source = dict(origin='resolved_process_entry', process_cwd='/fixture/parallel-checkout',
+                  argv_entry='/fixture/actual-code/app.py', resolved_entry='/fixture/actual-code/app.py',
+                  code_root='/fixture/actual-code', git_head='2'*40, git_state='clean',
+                  entry_sha256='a'*64, tree_sha256='b'*64, consistent_snapshot=True, loaded_bytes_proven=True)
+    return dict(schema_version=2, kind='offline_fixture', manifest_sha256=digest, runtime=runtime,
+                source=source, basis=dict(origin='independent_reproduction', revision='2'*40,
+                    entry_sha256='a'*64, tree_sha256='b'*64, reproduced=True),
+                rollback=dict(runtime=copy.deepcopy(runtime), rehearsed=True, origin='independent_restore_receipt',
+                    entry_sha256='a'*64, artifact_tree_sha256='b'*64, restored_tree_sha256='b'*64, environment_matched=True),
                 staging=dict(fixture_only=True, no_monitor=True, host_forwarding_passed=True,
                              api_auth_passed=True, business_state_unchanged=True),
                 claims=dict(approval='unverified', authenticity='unverified', ci='unverified'))
@@ -43,7 +51,7 @@ class ReleaseFixture(unittest.TestCase):
         self.write(self.m, manifest())
         self.write(self.e, evidence(hashlib.sha256(self.m.read_bytes()).hexdigest()))
         self.write(self.h, dict(schema_version=1, kind='offline_fixture_history',
-            repository='qqwq122825/ai-stock-desk', ref='refs/heads/main', commits=['1'*40]))
+            repository='qqwq122825/ai-stock-desk', ref='refs/heads/main', commits=['1'*40,'2'*40]))
 
     @staticmethod
     def write(path, value):
@@ -83,7 +91,8 @@ class TestReleasePreflight(ReleaseFixture):
         self.assertEqual(code, 2)
         self.assertTrue(out['offline_checks_passed'])
         self.assertEqual(set(out['blockers']), {'protected_ref_membership_unverified', 'approval_unverified',
-            'manifest_authenticity_unverified', 'ci_unverified', 'trusted_server_publisher_unavailable'})
+            'manifest_authenticity_unverified', 'ci_unverified', 'trusted_server_publisher_unavailable',
+            'process_source_not_server_verified','rollback_not_server_verified'})
 
     def test_well_formed_commit_outside_configured_history_is_rejected(self):
         h = json.loads(self.h.read_text()); h['commits'] = ['4'*40]; self.write(self.h,h)
@@ -121,7 +130,7 @@ class TestReleasePreflight(ReleaseFixture):
 
     def test_unknown_nested_fields_and_forged_trust_are_rejected(self):
         base = json.loads(self.e.read_text())
-        for target in ('', 'runtime', 'runtime.startup', 'rollback', 'rollback.runtime',
+        for target in ('', 'runtime', 'runtime.startup', 'source', 'basis', 'rollback', 'rollback.runtime',
                        'rollback.runtime.startup', 'staging', 'claims'):
             e = copy.deepcopy(base); obj = e
             for part in target.split('.') if target else []: obj = obj[part]
@@ -152,6 +161,56 @@ class TestReleasePreflight(ReleaseFixture):
                 code, out = self.cli('preflight','--evidence',str(self.e))
                 self.assertEqual(code, 2); self.assertIn(expected, out['blockers'])
                 self.assertFalse(out['offline_checks_passed'])
+
+    def test_cwd_is_not_entry_and_parallel_checkout_or_main_cannot_replace_it(self):
+        e = json.loads(self.e.read_text())
+        self.assertNotEqual(e['source']['process_cwd'], e['source']['code_root'])
+        self.assertTrue(self.cli('preflight','--evidence',str(self.e))[1]['offline_checks_passed'])
+        for replacement in ('/fixture/parallel-checkout', '/fixture/current-main'):
+            altered = copy.deepcopy(e)
+            altered['runtime']['code_root'] = replacement
+            altered['runtime']['entry_path'] = replacement+'/app.py'
+            altered['rollback']['runtime'] = copy.deepcopy(altered['runtime'])
+            self.write(self.e,altered)
+            out = self.cli('preflight','--evidence',str(self.e))[1]
+            self.assertFalse(out['offline_checks_passed'])
+            self.assertIn('runtime_source_substitution_or_path_mismatch',out['blockers'])
+        for claimed_origin in ('cwd', 'git_head_only', 'parallel_checkout', 'current_main'):
+            altered = copy.deepcopy(e); altered['source']['origin'] = claimed_origin; self.write(self.e,altered)
+            self.assertIn('independent_process_source_required',self.cli('preflight','--evidence',str(self.e))[1]['blockers'])
+
+    def test_partial_blob_matches_detached_unknown_head_or_dirty_entry_never_establish_basis(self):
+        base = json.loads(self.e.read_text())
+        for field,value,reason in (
+            ('source.git_state','unknown','actual_entry_tree_not_confirmed_clean'),
+            ('source.git_state','dirty','actual_entry_tree_not_confirmed_clean'),
+            ('source.git_head','5'*40,'exact_running_basis_not_reproduced'),
+            ('source.git_head',None,'resolved_process_source_incomplete'),
+            ('source.tree_sha256','c'*64,'exact_running_basis_not_reproduced'),
+            ('source.entry_sha256','c'*64,'exact_running_basis_not_reproduced'),
+            ('source.loaded_bytes_proven',None,'resolved_process_source_incomplete'),
+            ('source.consistent_snapshot',False,'resolved_process_source_incomplete'),
+            ('source.argv_entry',None,'resolved_process_source_incomplete'),
+            ('basis.reproduced',False,'exact_running_basis_not_reproduced'),
+            ('basis.tree_sha256',None,'exact_running_basis_not_reproduced'),
+            ('basis.revision','5'*40,'running_basis_outside_configured_history')):
+            with self.subTest(field=field):
+                e = copy.deepcopy(base); section,key=field.split('.'); e[section][key]=value;self.write(self.e,e)
+                out=self.cli('preflight','--evidence',str(self.e))[1]
+                self.assertFalse(out['offline_checks_passed']);self.assertIn(reason,out['blockers'])
+
+    def test_rollback_boolean_alone_cannot_replace_an_exact_restore_receipt(self):
+        base=json.loads(self.e.read_text())
+        for key,value in (('entry_sha256',None),('artifact_tree_sha256','c'*64),
+                          ('restored_tree_sha256','c'*64),('environment_matched',False)):
+            e=copy.deepcopy(base);e['rollback'][key]=value;self.write(self.e,e)
+            out=self.cli('preflight','--evidence',str(self.e))[1]
+            self.assertFalse(out['offline_checks_passed']);self.assertIn('exact_rollback_not_verified',out['blockers'])
+        old=copy.deepcopy(base);old['schema_version']=1;self.write(self.e,old)
+        self.assertIn('unsupported_evidence_schema',self.cli('preflight','--evidence',str(self.e))[1]['blockers'])
+        for section in ('source','basis'):
+            missing=copy.deepcopy(base);del missing[section];self.write(self.e,missing)
+            self.assertFalse(self.cli('preflight','--evidence',str(self.e))[1]['schema_valid'])
 
     def test_input_links_devices_and_missing_files_are_not_followed(self):
         self.m.unlink()

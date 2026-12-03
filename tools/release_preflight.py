@@ -11,10 +11,13 @@ import sys
 
 LIMIT = 65536
 MANIFEST_KEYS = {'schema_version', 'mode', 'site', 'repository', 'ref', 'sha', 'release_id', 'activation'}
-RUNTIME_KEYS = {'revision', 'backend', 'data_path', 'startup'}
+RUNTIME_KEYS = {'revision', 'backend', 'data_path', 'startup', 'entry_path', 'code_root'}
+SOURCE_KEYS = {'origin', 'process_cwd', 'argv_entry', 'resolved_entry', 'code_root', 'git_head',
+               'git_state', 'entry_sha256', 'tree_sha256', 'consistent_snapshot', 'loaded_bytes_proven'}
 STAGING_KEYS = {'fixture_only', 'no_monitor', 'host_forwarding_passed', 'api_auth_passed', 'business_state_unchanged'}
 TRUST_BLOCKERS = ['protected_ref_membership_unverified', 'approval_unverified',
-                  'manifest_authenticity_unverified', 'ci_unverified', 'trusted_server_publisher_unavailable']
+                  'manifest_authenticity_unverified', 'ci_unverified', 'trusted_server_publisher_unavailable',
+                  'process_source_not_server_verified', 'rollback_not_server_verified']
 
 
 class Invalid(ValueError):
@@ -70,14 +73,18 @@ def validate_manifest(m):
             'invalid_release_id')
 
 
+def local_path(path):
+    require(path is None or (type(path) is str and path.startswith('/') and not path.startswith('//')
+            and len(path) <= 1024 and posixpath.normpath(path) == path
+            and not any(ord(c) < 32 for c in path)), 'invalid_local_path')
+
+
 def runtime(r):
     exact(r, RUNTIME_KEYS)
     require(r['revision'] is None or sha(r['revision']), 'invalid_runtime_revision')
     require(type(r['backend']) is str and r['backend'] in ('unknown', 'sqlite', 'mysql'), 'invalid_backend')
-    path = r['data_path']
-    require(path is None or (type(path) is str and path.startswith('/') and not path.startswith('//')
-            and len(path) <= 1024 and posixpath.normpath(path) == path
-            and not any(ord(c) < 32 for c in path)), 'invalid_data_path')
+    for name in ('data_path', 'entry_path', 'code_root'):
+        local_path(r[name])
     startup = r['startup']
     exact(startup, {'host', 'port', 'monitor_enabled'})
     require(startup['host'] in ('127.0.0.1', '::1'), 'nonloopback_startup_host')
@@ -86,14 +93,37 @@ def runtime(r):
 
 
 def validate_evidence(e):
-    exact(e, {'schema_version', 'kind', 'manifest_sha256', 'runtime', 'rollback', 'staging', 'claims'})
-    require(type(e['schema_version']) is int and e['schema_version'] == 1, 'unsupported_evidence_schema')
+    exact(e, {'schema_version', 'kind', 'manifest_sha256', 'runtime', 'source', 'basis', 'rollback', 'staging', 'claims'})
+    require(type(e['schema_version']) is int and e['schema_version'] == 2, 'unsupported_evidence_schema')
     require(e['kind'] == 'offline_fixture', 'only_offline_fixture_evidence_supported')
     require(sha(e['manifest_sha256'], 64), 'invalid_manifest_digest')
     runtime(e['runtime'])
-    exact(e['rollback'], {'runtime', 'rehearsed'})
+    source = e['source']
+    exact(source, SOURCE_KEYS)
+    require(source['origin'] == 'resolved_process_entry', 'independent_process_source_required')
+    for name in ('process_cwd', 'argv_entry', 'resolved_entry', 'code_root'):
+        local_path(source[name])
+    require(source['git_head'] is None or sha(source['git_head']), 'invalid_source_head')
+    require(source['git_state'] in ('clean', 'dirty', 'unknown'), 'invalid_git_state')
+    for name in ('entry_sha256', 'tree_sha256'):
+        require(source[name] is None or sha(source[name], 64), 'invalid_source_fingerprint')
+    for name in ('consistent_snapshot', 'loaded_bytes_proven'):
+        require(source[name] is None or type(source[name]) is bool, 'invalid_source_observation')
+    basis = e['basis']
+    exact(basis, {'origin', 'revision', 'entry_sha256', 'tree_sha256', 'reproduced'})
+    require(basis['origin'] == 'independent_reproduction', 'independent_reproduction_required')
+    require(basis['revision'] is None or sha(basis['revision']), 'invalid_basis_revision')
+    for name in ('entry_sha256', 'tree_sha256'):
+        require(basis[name] is None or sha(basis[name], 64), 'invalid_basis_fingerprint')
+    require(type(basis['reproduced']) is bool, 'invalid_reproduction_claim')
+    exact(e['rollback'], {'runtime', 'rehearsed', 'origin', 'entry_sha256', 'artifact_tree_sha256',
+                          'restored_tree_sha256', 'environment_matched'})
     runtime(e['rollback']['runtime'])
     require(type(e['rollback']['rehearsed']) is bool, 'invalid_rollback_claim')
+    require(e['rollback']['origin'] == 'independent_restore_receipt', 'independent_rollback_receipt_required')
+    for name in ('entry_sha256', 'artifact_tree_sha256', 'restored_tree_sha256'):
+        require(e['rollback'][name] is None or sha(e['rollback'][name], 64), 'invalid_rollback_fingerprint')
+    require(type(e['rollback']['environment_matched']) is bool, 'invalid_rollback_environment_claim')
     exact(e['staging'], STAGING_KEYS)
     require(all(type(v) is bool for v in e['staging'].values()), 'invalid_staging_claim')
     exact(e['claims'], {'approval', 'authenticity', 'ci'})
@@ -123,10 +153,32 @@ def preflight(e, digest, h, candidate):
         issues.append('manifest_digest_mismatch')
     r = e['runtime']
     if (r['revision'] is None or r['backend'] == 'unknown' or r['data_path'] is None
-            or r['startup']['monitor_enabled'] is None):
+            or r['startup']['monitor_enabled'] is None or r['entry_path'] is None or r['code_root'] is None):
         issues.append('runtime_facts_missing')
+    source, basis = e['source'], e['basis']
+    if (any(source[k] is None for k in SOURCE_KEYS - {'origin', 'git_state'})
+            or source['consistent_snapshot'] is not True or source['loaded_bytes_proven'] is not True):
+        issues.append('resolved_process_source_incomplete')
+    if (source['code_root'] is None or source['resolved_entry'] != posixpath.join(source['code_root'], 'app.py')
+            or r['entry_path'] != source['resolved_entry'] or r['code_root'] != source['code_root']):
+        issues.append('runtime_source_substitution_or_path_mismatch')
+    if source['git_state'] != 'clean':
+        issues.append('actual_entry_tree_not_confirmed_clean')
+    if (not basis['reproduced'] or basis['revision'] is None or basis['revision'] != r['revision']
+            or basis['revision'] != source['git_head'] or basis['entry_sha256'] is None
+            or basis['tree_sha256'] is None or basis['entry_sha256'] != source['entry_sha256']
+            or basis['tree_sha256'] != source['tree_sha256']):
+        issues.append('exact_running_basis_not_reproduced')
+    if h is None or basis['revision'] not in h['commits']:
+        issues.append('running_basis_outside_configured_history')
     if e['rollback']['runtime'] != r or not e['rollback']['rehearsed']:
         issues.append('rollback_not_matched_or_rehearsed')
+    rollback = e['rollback']
+    if (not rollback['environment_matched'] or rollback['entry_sha256'] is None
+            or rollback['entry_sha256'] != source['entry_sha256'] or rollback['artifact_tree_sha256'] is None
+            or rollback['artifact_tree_sha256'] != source['tree_sha256']
+            or rollback['restored_tree_sha256'] != rollback['artifact_tree_sha256']):
+        issues.append('exact_rollback_not_verified')
     if not all(e['staging'].values()):
         issues.append('staging_checks_incomplete')
     return issues
