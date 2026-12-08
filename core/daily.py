@@ -12,7 +12,7 @@
 import logging
 import time
 
-from . import broker, committee, db, llm, market, notify, screener
+from . import broker, committee, db, llm, market, notify, screener, model_batch
 from .config import load_config
 
 log = logging.getLogger("daily")
@@ -32,6 +32,7 @@ def _saver(callback):
     return save
 
 
+@model_batch.scope()
 def run_daily_close(progress=None, force=False, accounts=None, checkpoint=None, save_checkpoint=None):
     """每个交给 AI 的账户各跑一遍（模拟盘、实盘的选股和委员会互不共用）。默认只有模拟盘。"""
     cfg = load_config()
@@ -47,6 +48,10 @@ def run_daily_close(progress=None, force=False, accounts=None, checkpoint=None, 
         accts = [a for a in checkpoint["account_order"] if a in cfg["ai"]["accounts"] and a in accts]
     out = {"accounts": {}, "approved": [], "reviewed": []}
     for a in accts:
+        if model_batch.current().stopped:
+            out['accounts'][a] = dict(error=str(model_batch.BatchStopped()), approved=[], reviewed=[],
+                                     paid_requests_stopped=True)
+            continue
         if a == "live":
             acc = db.one("SELECT cash FROM accounts WHERE id='live'") or {}
             if not acc.get("cash") and not db.one("SELECT 1 FROM positions WHERE account='live' AND shares>0"):
@@ -62,6 +67,8 @@ def run_daily_close(progress=None, force=False, accounts=None, checkpoint=None, 
             r = {"error": str(e), "approved": [], "reviewed": []}
             notify.send("收盘流程失败（%s）" % ("实盘" if a == "live" else "模拟盘"), str(e), kind="system")
         out["accounts"][a] = r
+        if model_batch.current().stopped:
+            r['paid_requests_stopped'] = True
         out["approved"] += r.get("approved", [])
         out["reviewed"] += r.get("reviewed", [])
         weekly_sent = checkpoint is not None and checkpoint["accounts"].get(a, {}).get("weekly_sent")
@@ -164,7 +171,11 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None):
             save()  # 固定候选后才发模型请求；重试不会补位扩展到新的候选
     summary["skipped"] = skipped
 
+    batch = model_batch.current() or model_batch.Batch()
+
+    @model_batch.scope(batch)
     def review(c):
+        batch.check()
         if cp is not None:
             current = load_config()
             if (account not in current["ai"]["accounts"] or not current["screener"].get("auto_daily", True)
@@ -219,7 +230,7 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None):
                     summary["errors"].append("%s: %s" % (c["symbol"], e))
                 if cp is not None:
                     save()
-            if cp is not None and summary["errors"]:
+            if batch.stopped or (cp is not None and summary["errors"]):
                 summary["errors"] += ["%s: 前批故障，尚未审核" % c["symbol"] for c in picked[offset + par:]]
                 break
     for k in ("reviewed", "approved", "rejected"):

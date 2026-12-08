@@ -17,7 +17,7 @@ import urllib.request
 import urllib.error
 import urllib.parse
 
-from . import agent, market, llm_usage
+from . import agent, market, llm_usage, model_batch
 from .config import BASE_DIR, load_config
 from .model_errors import ModelOutputError
 
@@ -27,6 +27,7 @@ _last_call = {"ts": 0}
 _test_lock = threading.Lock()
 
 
+@model_batch.scope()
 def test_connection(*, committee_only=False):
     """只验证已保存的模型凭据，不构造行情上下文、不生成或执行交易决策。"""
     if not _test_lock.acquire(blocking=False):
@@ -52,6 +53,7 @@ def test_connection(*, committee_only=False):
         committee_model = cfg.get("committee_model") or cfg.get("llm_model")
         models = [committee_model] if committee_only else [cfg.get("llm_model"), committee_model]
         for model in dict.fromkeys(models):
+            model_batch.current().check()
             started = time.monotonic()
             result = {"model": llm_usage.model_label(model, cfg.get("llm_api_key")), "ok": False, "code": None}
             usage = None
@@ -70,6 +72,8 @@ def test_connection(*, committee_only=False):
                     raise ValueError("No model response")
                 result.update(ok=True, message="已接通，模型已响应")
             except urllib.error.HTTPError as exc:
+                if model_batch.exact_payment_error(exc):
+                    model_batch.current().stop()
                 result["code"] = exc.code
                 result["message"] = ({401: "API Key 无效或已失效", 403: "当前 Key 无权访问此模型",
                                       402: "当前 API 账户余额/额度不足", 404: "接口路径或模型名不存在",
@@ -85,8 +89,11 @@ def test_connection(*, committee_only=False):
             _record_usage(source="connection_test", model=result["model"], ok=result["ok"], status=result["code"],
                           duration_ms=result["ms"], usage=usage)
             results.append(result)
+            if model_batch.current().stopped:
+                break
         ok = all(r["ok"] for r in results)
-        return {"ok": ok, "message": ("委员会模型已接通" if committee_only else "全部模型已接通（仅连接测试，未执行交易）") if ok else "连接测试未全部通过，请查看各模型结果",
+        return {"ok": ok, "message": ("委员会模型已接通" if committee_only else "全部模型已接通（仅连接测试，未执行交易）") if ok else
+                ("本次探测收到 HTTP 402，已停止其余模型探测，请检查当前账户额度" if model_batch.current().stopped else "连接测试未全部通过，请查看各模型结果"),
                 "tested_at": market.now().strftime("%Y-%m-%d %H:%M:%S"), "results": results}
     finally:
         _test_lock.release()
@@ -110,6 +117,7 @@ def _record_usage(*, api_key=None, **fields):
 
 
 def chat(messages, cfg, json_mode=True):
+    batch = cfg.get('_request_batch') or model_batch.current()
     body = {"model": cfg["llm_model"], "messages": messages, "temperature": 0.3}
     if json_mode:
         body["response_format"] = {"type": "json_object"}
@@ -117,6 +125,8 @@ def chat(messages, cfg, json_mode=True):
                                  data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json",
                                           "Authorization": "Bearer " + cfg["llm_api_key"]})
+    if batch:
+        batch.check()  # Admission is not a billable attempt; do not meter denied work.
     started = time.monotonic()
     ok, status, usage = False, None, None
     try:
@@ -138,6 +148,8 @@ def chat(messages, cfg, json_mode=True):
         return content
     except urllib.error.HTTPError as exc:
         status = exc.code
+        if batch and model_batch.exact_payment_error(exc):
+            batch.stop()
         raise
     finally:
         _record_usage(source=cfg.get("_usage_source", "unclassified"),

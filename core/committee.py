@@ -22,7 +22,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import agent, broker, db, indicators, market, news
+from . import agent, broker, db, indicators, market, news, model_batch
 from .config import BASE_DIR, DATA_DIR, load_config
 from .model_errors import ModelOutputError
 
@@ -354,17 +354,27 @@ def get_run(run_id):
 def _ask(role, payload, roles, cfg):
     from . import llm
     from . import operations
-    cfg = dict(cfg, _usage_source="committee:" + role)
+    batch = cfg.get('_request_batch') or model_batch.current() or model_batch.Batch()
+    cfg = dict(cfg, _usage_source="committee:" + role, _request_batch=batch)
     msgs = [{"role": "system", "content": system_prompt(role, roles)},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)}]
     last = None
     for attempt in range(2):
+        batch.check()
         try:
             answer = llm.parse_json(llm.chat(msgs, cfg))
+            batch.check()
             validate_role_output(role, answer)
             operations.success("committee")
             return answer
         except Exception as e:
+            if isinstance(e, model_batch.BatchStopped):
+                raise
+            if model_batch.exact_payment_error(e):
+                batch.stop()
+                operations.failure("committee", e)
+                return {"stance": "中性", "score": 0, "confidence": 0, "error": True,
+                        "summary": str(model_batch.BatchStopped()), "error_kind": "payment_required", "http_status": 402}
             last = e
             if attempt == 1 or getattr(e, "code", None) in (401, 402, 403):
                 break
@@ -386,11 +396,14 @@ def _brief(op):
     return {k: op[k] for k in keep if k in op}
 
 
+@model_batch.scope()
 def run_builtin(sym, account="paper", intent="open", trigger="manual", progress=None, rid=None):
     from . import llm
+    model_batch.current().check()
     if not llm.enabled():
         raise RuntimeError("内置大模型未启用，请用外部模式：agent_cli.py committee start %s" % sym)
     ai_cfg = dict(load_config()["ai"])
+    ai_cfg['_request_batch'] = model_batch.current()
     if ai_cfg.get("committee_model"):
         ai_cfg["llm_model"] = ai_cfg["committee_model"]
     rounds = load_config()["committee"]["debate_rounds"]
@@ -402,6 +415,7 @@ def run_builtin(sym, account="paper", intent="open", trigger="manual", progress=
     ext = progress or (lambda m: None)
 
     def say(step, stage):
+        model_batch.current().check()
         _progress(rid, step, total, stage)
         ext("#%d %s" % (rid, stage))
     try:
@@ -410,9 +424,16 @@ def run_builtin(sym, account="paper", intent="open", trigger="manual", progress=
         _save_dossier(rid, dossier)
         say(2, "5 位分析师并行分析中…")
         with ThreadPoolExecutor(max_workers=5) as ex:
-            ops = dict(zip(ANALYSTS, ex.map(lambda r: _ask(r, {"dossier": dossier}, roles, ai_cfg), ANALYSTS)))
-        for r, op in ops.items():
-            save_opinion(rid, r, op)
+            futures = {r: ex.submit(_ask, r, {"dossier": dossier}, roles, ai_cfg) for r in ANALYSTS}
+            ops = {}
+            for r, future in futures.items():
+                try:
+                    op = future.result()
+                except model_batch.BatchStopped:
+                    continue  # Never invent opinions for work denied before it completed.
+                ops[r] = op
+                save_opinion(rid, r, op)
+        model_batch.current().check()
         reports = {ROLE_NAMES[r]: _brief(op) for r, op in ops.items()}
         debate = []
         for rnd in range(1, rounds + 1):
@@ -443,6 +464,9 @@ def run_builtin(sym, account="paper", intent="open", trigger="manual", progress=
         pm = _ask("pm", {"dossier_core": _core(dossier), "analyst_reports": reports, "debate": debate,
                          "research_manager": _brief(mgr), "trader": _brief(trader), "risk": _brief(risk),
                          "account": dossier["account"], "existing_plan": dossier["existing_plan"]}, roles, ai_cfg)
+        if model_batch.current().stopped and pm.get('error_kind') == 'payment_required':
+            save_opinion(rid, 'pm', pm)
+        model_batch.current().check()
         res = finalize(rid, pm)
         ext("#%d 结论：%s（%s）" % (rid, res["decision"], res.get("summary", "")))
         PROGRESS.pop(rid, None)

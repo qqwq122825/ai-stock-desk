@@ -7,7 +7,7 @@ import os
 import re
 import threading
 
-from . import config, daily, llm, market, notify
+from . import config, daily, llm, market, notify, model_batch
 from .config import DATA_DIR, load_config
 
 log = logging.getLogger("close_job")
@@ -196,6 +196,7 @@ def poll(monitor, now, cfg):
         raise
 
 
+@model_batch.scope()
 def _run(monitor, now):
     # 获得跨进程锁后重读，不能使用调度前的旧快照。
     now = market.now()
@@ -246,6 +247,20 @@ def _run(monitor, now):
         cutoff = current.replace(hour=17, minute=0, second=0, microsecond=0)
         return current.strftime("%Y%m%d") == day and next_ts < cutoff.timestamp()
 
+    def pause_payment():
+        current = market.now()
+        next_retry = current.timestamp() + RETRY_SECONDS
+        if st['attempts'] >= MAX_ATTEMPTS or st['probes'] >= MAX_PROBES:
+            stop_recovery('HTTP 402 后恢复次数已达上限，未完成项保留；不再自动调用。')
+        elif not _window(current) or not next_within_window(current, next_retry):
+            stop_recovery('HTTP 402 后下次探测已超过本日窗口，未完成项保留；不再自动调用。')
+        else:
+            st.update(status='retry_wait', next_retry=next_retry,
+                      message='HTTP 402：本轮已暂停，10分钟后短探测；接通后只继续未完成项，17:00截止')
+            save()
+            monitor.status['daily'] = st['message']
+            notify.send('收盘模型暂停等待恢复', st['message'], kind='system')
+
 
     if st["attempts"]:
         if not llm.enabled():
@@ -256,6 +271,13 @@ def _run(monitor, now):
                   message="等待恢复：先短测试模型连接，未重跑委员会")
         save()                         # 请求之前计数，重启不能绕过限额
         probe = llm.test_connection(committee_only=True)
+        # Only this freshly completed probe, never checkpoint text or old usage/errors.
+        if any(isinstance(r, dict) and r.get('ok') is False and type(r.get('code')) is int and r['code'] == 402
+               for r in probe.get('results', [])):
+            model_batch.current().stop()
+        if model_batch.current().stopped:
+            pause_payment()
+            return
         if not probe.get("ok"):
             if st["probes"] >= MAX_PROBES:
                 stop_recovery("失败：委员会模型探测已达上限，未完成项保留，不再自动调用。")
@@ -285,6 +307,9 @@ def _run(monitor, now):
     except Exception as exc:
         log.exception("收盘流程未完成，保留检查点")
         errors = [type(exc).__name__]    # 不将异常中的URL/凭据写入通知
+    if model_batch.current().stopped:
+        pause_payment()
+        return
     if errors:
         st.update(status="retry_wait", next_retry=market.now().timestamp() + RETRY_SECONDS,
                   message="失败：收盘流程未完成；10分钟后短探测再恢复，17:00截止")
