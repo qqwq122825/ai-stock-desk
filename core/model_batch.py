@@ -9,7 +9,7 @@ _current = ContextVar('model_request_batch', default=None)
 
 class BatchStopped(RuntimeError):
     def __init__(self):
-        super().__init__('本批模型请求收到 HTTP 402，已停止后续付费请求；原失败记录保留')
+        super().__init__('本轮模型请求收到 HTTP 402，已停止本轮后续付费请求；原失败记录保留')
 
 
 def exact_payment_error(exc):

@@ -176,25 +176,73 @@ class TestBatch402Recovery(unittest.TestCase):
     _patch=recovery_fixtures.TestCloseRecoveryScheduler._patch
     poll=recovery_fixtures.TestCloseRecoveryScheduler.poll
     state=recovery_fixtures.TestCloseRecoveryScheduler.state
-    def test_current_batch402_is_terminal_without_further_probes_even_after_restart(self):
+    def test_current_batch402_pauses_then_resumes_after_backoff_even_after_restart(self):
         def fail(**kwargs):
             with patch.object(llm,'chat',side_effect=payment()),patch.object(operations,'failure'):
                 committee._ask('technical',{}, {'technical':'fixture'},{})
             return self.failure
         self.run.side_effect=fail
         self.poll()
-        self.assertEqual(self.state()['status'],'exhausted')
-        self.assertEqual(self.state()['attempts'],1);self.assertEqual(self.state()['next_retry'],0)
-        self.poll(minutes=10,monitor=types.SimpleNamespace(status={}))
+        self.assertEqual(self.state()['status'],'retry_wait')
+        self.assertEqual(self.state()['attempts'],1)
+        self.assertEqual(self.state()['next_retry'],self.now.timestamp()+600)
+        self.poll(minutes=9,monitor=types.SimpleNamespace(status={}))
         self.assertEqual(self.run.call_count,1);self.probe.assert_not_called()
-        self.assertFalse((self.directory/'daily_close.done').exists())
+        self.run.side_effect=None;self.run.return_value=self.success
+        self.poll(minutes=1,monitor=types.SimpleNamespace(status={}))
+        self.assertEqual(self.run.call_count,2);self.probe.assert_called_once()
+        self.assertEqual(self.state()['status'],'done')
 
-    def test_current_probe402_stops_the_batch_but_old_error_text_does_not(self):
+    def test_current_probe402_waits_again_then_recovers_without_replaying_before_success(self):
         self.run.return_value=self.failure
         self.poll();self.assertEqual(self.state()['status'],'retry_wait')
         self.probe.return_value={'ok':False,'results':[{'ok':False,'code':402}]}
-        self.poll(minutes=10);self.assertEqual(self.state()['status'],'exhausted')
-        self.poll(minutes=10);self.assertEqual(self.probe.call_count,1);self.assertEqual(self.run.call_count,1)
+        self.poll(minutes=10);self.assertEqual(self.state()['status'],'retry_wait')
+        self.poll(minutes=9);self.assertEqual(self.probe.call_count,1);self.assertEqual(self.run.call_count,1)
+        self.probe.return_value={'ok':True,'results':[{'ok':True,'code':200}]}
+        self.run.return_value=self.success
+        self.poll(minutes=1)
+        self.assertEqual(self.state()['status'],'done');self.assertEqual(self.run.call_count,2)
+
+    def test_read_only_recovery_view_displays_next_check_after402_without_triggering_a_request(self):
+        import app
+        def fail(**kwargs):
+            with patch.object(llm,'chat',side_effect=payment()),patch.object(operations,'failure'):
+                committee._ask('technical',{}, {'technical':'fixture'},{})
+            return self.failure
+        self.run.side_effect=fail;self.poll()
+        alive=types.SimpleNamespace(is_alive=lambda:True,stop_flag=threading.Event())
+        with patch.object(self.job.os.path,'isfile',return_value=True),patch.dict(self.job.market._day_cache,{self.day:True}), \
+                patch.object(app,'MONITOR',alive):
+            view=app.api_recovery_status({'account':'paper'}, {})
+        self.assertEqual(view['state'],'waiting')
+        self.assertEqual(view['next_check_at'],self.now.timestamp()+600)
+        self.assertEqual(self.run.call_count,1);self.probe.assert_not_called()
+
+    def test_repeated402_probes_are_bounded_and_never_mark_complete(self):
+        self.run.return_value=self.failure
+        self.probe.return_value={'ok':False,'results':[{'ok':False,'code':402}]}
+        self.poll()
+        for _ in range(9):self.poll(minutes=10)
+        self.assertEqual(self.probe.call_count,6);self.assertEqual(self.run.call_count,1)
+        self.assertEqual(self.state()['status'],'exhausted');self.assertEqual(self.state()['next_retry'],0)
+        self.assertFalse((self.directory/'daily_close.done').exists())
+
+    def test_402_wait_does_not_extend_the_existing_window_or_attempt_budget(self):
+        def fail(**kwargs):
+            with patch.object(llm,'chat',side_effect=payment()),patch.object(operations,'failure'):
+                committee._ask('technical',{}, {'technical':'fixture'},{})
+            return self.failure
+        self.run.side_effect=fail
+        self.poll()
+        for _ in range(4):self.poll(minutes=10)
+        self.assertEqual(self.run.call_count,3)
+        self.assertEqual(self.state()['status'],'exhausted')
+        # A fresh fixture day near the cutoff cannot schedule an out-of-window probe.
+        self.now=self.now.replace(day=1,month=12,hour=16,minute=55)
+        self.poll()
+        self.assertEqual(self.state()['status'],'exhausted')
+        self.assertEqual(self.state()['next_retry'],0)
 
     def test_history_does_not_poison_fresh_success_or_string402_probe(self):
         self.run.side_effect=[self.failure,self.success]
