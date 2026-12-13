@@ -7,6 +7,37 @@ const accountOf = x => x?.account || 'paper' // legacy committee records used NU
 const checkAccount = a => {if (!['paper','live'].includes(a)) throw new Error('无效的账户')}
 const list = x => { if (!Array.isArray(x)) throw new Error('服务器返回了不完整的列表'); return x }
 
+// 只联接同一账户、同日原批次内、会议号和股票代码均匹配的批准；不补查也不猜测。
+export function linkBatchApprovals(history,outcomes) {
+  const links=new Map()
+  if(!history || !outcomes || history.account!==outcomes.account) return links
+  const day=t=>new Date(t*1000+28800000).toISOString().slice(0,10).replaceAll('-','')
+  const ids=new Set(), duplicates=new Set()
+  for(const r of history.items) {
+    if(!Array.isArray(r.approval_refs)) continue
+    for(const ref of r.approval_refs) {
+      if(!validId(ref?.run_id)) continue
+      if(ids.has(ref.run_id)) duplicates.add(ref.run_id)
+      ids.add(ref.run_id)
+    }
+  }
+  for(const r of history.items) {
+    const refs=r.approval_refs
+    if(!Array.isArray(refs) || refs.length>r.approved || !Number.isFinite(r.started_at) ||
+       r.started_at<=0 || r.started_at>=8640000000000-28800 || day(r.started_at)!==r.day ||
+       new Set(refs.map(x=>x?.symbol)).size!==refs.length) continue
+    const matches=[]
+    for(const ref of refs) {
+      if(!validId(ref?.run_id) || duplicates.has(ref.run_id) || typeof ref.symbol!=='string' ||
+         !/^(sh|sz|bj)\d{6}$/.test(ref.symbol) || r.pending_symbols.includes(ref.symbol)) continue
+      const a=outcomes.items.find(x=>x.id===ref.run_id && x.symbol===ref.symbol)
+      if(a && a.finished_at>=r.started_at && day(a.finished_at)===r.day) matches.push(a)
+    }
+    if(matches.length) links.set(r.screen_id,matches)
+  }
+  return links
+}
+
 export function reviewState(r) {
   if (!r) return ''
   if (r.status === 'error' || isActive(r)) return r.status

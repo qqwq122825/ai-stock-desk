@@ -57,6 +57,28 @@ class BatchHistory(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.get("other")
 
+    def test_only_exact_approved_ids_and_same_day_start_leave_the_checkpoint(self):
+        self.write("20261211",27)
+        st=job.read_state("20261211")
+        part=st["checkpoint"]["accounts"]["paper"]
+        part["started_at"]=self.now.replace(day=11,hour=15).timestamp()
+        for i,key in enumerate(part["results"]):
+            part["results"][key]["run_id"]=123+i
+        job._save(st)
+        with patch.object(db,"all",side_effect=AssertionError), patch.object(db,"one",side_effect=AssertionError):
+            row=self.get()["items"][0]
+        self.assertEqual(row["approval_refs"],[{"symbol":"sh600000","run_id":123}])
+        self.assertEqual(row["started_at"],part["started_at"])
+        self.assertNotIn("PRIVATE", str(row))
+        for invalid in [None, True, -1, "123", 2**53]:
+            part["results"]["sh600000"]["run_id"]=invalid
+            job._save(st)
+            row=self.get()["items"][0]
+            self.assertEqual((row["approved"],row["approval_refs"]),(1,[]))
+        part["started_at"]-=86400
+        job._save(st)
+        self.assertNotIn("approval_refs", self.get()["items"][0])
+
     def test_unreadable_duplicate_and_invalid_not_counted_as_zero_or_rejection(self):
         self.write("20261211", 27)
         self.write("20261210", 27)

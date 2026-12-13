@@ -459,6 +459,16 @@ class TestDailyCheckpointRecovery(Base):
     def run_close(self):
         return daily.run_daily_close(checkpoint=self.checkpoint, save_checkpoint=self.save)
 
+    def test_summary_identifies_approval_without_promising_a_purchase(self):
+        self.cfg["screener"]["committee_top"] = 1
+        with patch.object(daily.committee, "run_builtin", return_value=self.result(123)):
+            self.run_close()
+        recap = next(body for title,body in SENT if "收盘总结" in title)
+        self.assertIn("#123", recap)
+        self.assertIn("批准不等于成交", recap)
+        self.assertIn("可能在下个交易时段前到期", recap)
+        self.assertNotIn("会自动买入", recap)
+
     def test_first_402_stops_three_concurrent_committees_and_reset_resumes(self):
         from core import committee, operations
         self.cfg["screener"].update(committee_top=3, committee_parallel=3)

@@ -5,7 +5,7 @@
   2. 对前 N 只（跳过已持有、已有有效委员会结论的）用内置大模型开投研委员会
   3. 通过的加入自选（注明入场上限/止损），未通过的记录原因
   4. 推送一条收盘总结到微信，并写交易日志
-  → 第二天盘中，每 10 分钟的内置 AI 看到"委员会已通过 + 价格合适"就会在模拟盘买入
+  → 批准不等于成交；是否执行仍取决于盘中决策、批准有效期和风控。
 
 需要：config.ai 内置大模型已启用（否则只做选股，不开委员会）。
 """
@@ -267,8 +267,9 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
         int(regime.get("position_cap", 0) * 100)),
              an + "：总资产 %.2f，今日 %s%%，持仓 %d 只" % (snap["equity"], snap["day_pnl_pct"], len(snap["positions"])), ""]
     if summary["approved"]:
-        lines.append("✅ **委员会通过（%s）：**" % ("明天价格合适会自动买入" if account == "paper" else "AI 会生成建议单等你确认"))
-        lines += ["- %s：%s" % (a["name"], a["summary"]) for a in summary["approved"]]
+        lines.append("✅ **委员会通过（%s）：**" % ("模拟盘，仍需盘中决策及风控" if account == "paper" else "实盘，仍需人工确认"))
+        lines.append("批准不等于成交。批准可能在下个交易时段前到期，届时不能沿用。")
+        lines += ["- #%d %s：%s" % (a["run_id"], a["name"], a["summary"]) for a in summary["approved"]]
     if summary["rejected"]:
         lines.append("❌ 未通过：" + "；".join("%s（%s）" % (a["name"], a["why"][:40]) for a in summary["rejected"]))
     if summary["errors"]:

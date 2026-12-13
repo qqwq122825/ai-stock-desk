@@ -48,12 +48,13 @@ const srv=http.createServer((req,res)=>{
     const items=[11,10,9,8,7].map(d=>{
       const sent=[11,10,8].includes(d),done=d===11,pending=done?5:sent?10:0
       return {day:'202612'+String(d).padStart(2,'0'),screen_id:16+d,planned:sent?10:0,completed:done?5:0,approved:done?1:0,wait:done?2:0,rejected:done?2:0,pending,
+        started_at:done?1796972830:undefined,approval_refs:done?[{symbol:'sh600001',run_id:21}]:[],
         system_402:sent?['probe']:[],causes:done?['market']:[],stopped:sent,no_position:!sent,pending_symbols:Array.from({length:pending},(_,i)=>'sz00000'+i)}
     })
     data={account:a,totals,items,usage:'read',skipped:0}
   }
   else if(url.pathname==='/api/committee/outcomes')data={account:a,hours:30,items:a==='live'?[]:[
-      {id:21,symbol:'FIX-A',name:'未成交样本',finished_at:1796975100,end_at:1797083100,window:'expired',has_session:false,buys:0,outcome:'unlinked'},
+      {id:21,symbol:'sh600001',name:'未成交样本',finished_at:1796975100,end_at:1797083100,window:'expired',has_session:false,buys:0,outcome:'unlinked'},
       {id:17,symbol:'FIX-C',name:'观望样本',finished_at:1795400000,end_at:1795508000,window:'expired',has_session:true,buys:0,outcome:'unlinked',
         trace:{decisions:23,holds:0,unscoped_holds:1,last_hold:384,requests:0,denied:0,reviewing:0,incomplete:0}},
       {id:12,symbol:'FIX-B',name:'平仓样本',finished_at:1795400000,end_at:1795508000,window:'expired',has_session:true,buys:1,outcome:'closed',net_pnl:89,fees:11}]}
@@ -158,6 +159,10 @@ try{
     assert.match(await js("document.querySelector('.batches').innerText"),/3 个收盘时段出现 402/)
     await js("document.querySelector('.batches .toggle').click()")
     await until("document.querySelector('.batches')?.innerText.includes('仓位上限为零')")
+    await until("document.querySelector('.batches .linked')?.innerText.includes('1 项未覆盖常规交易时段')")
+    const receipt=await js("document.querySelector('.batches .receipt').innerText")
+    assert.match(receipt,/#21 未成交样本[\s\S]*12-11 周五 15:45 通过[\s\S]*12-12 周六 21:45 到期[\s\S]*未覆盖常规交易时段[\s\S]*未见关联买入/)
+    assert.equal(requests.filter(([,u])=>u.startsWith('/api/committee/outcomes?')).length,1)
     await js("document.querySelector('.batches summary').click()")
     await until("document.querySelector('.batches').innerText.includes('sz000004')")
     await bounds();await snap('batch-mobile')

@@ -1,14 +1,29 @@
 <script setup>
 import {computed,ref,watch,onBeforeUnmount} from 'vue'
-import {liveApi} from '../live-api.js'
+import {liveApi,linkBatchApprovals} from '../live-api.js'
 import {createReadResource} from '../resource.js'
 
-const props=defineProps({account:{type:String,required:true},snapshot:Object})
+const props=defineProps({account:{type:String,required:true},snapshot:Object,outcomes:Object})
 const {value,loading,error,load,cancel}=createReadResource()
 const expanded=ref(false)
 const totals=computed(()=>value.value?.totals)
 const rows=computed(()=>value.value?.items || [])
 const signalDays=computed(()=>rows.value.filter(r=>r.system_402.length||r.probe_402||r.causes.includes('balance')).length)
+const links=computed(()=>linkBatchApprovals(error.value || loading.value ? null : value.value,props.outcomes))
+const receipts=computed(()=>[...links.value.values()].flat())
+const noSession=computed(()=>receipts.value.filter(a=>!a.has_session).length)
+function stamp(t){
+  const d=new Date(t*1000+28800000),iso=d.toISOString()
+  return iso.slice(5,10)+' 周'+'日一二三四五六'[d.getUTCDay()]+' '+iso.slice(11,16)
+}
+const endLabel={expired:'到期',superseded:'被新会议替代',current:'预计到期'}
+function receiptLabel(a){
+  if(a.buys>0) return '有关联买入'
+  if(a.outcome==='rejected') return '买入请求被拒'
+  if(a.outcome==='mixed') return '无法单独核算'
+  if(a.outcome==='order_only') return '有委托，未匹配成交'
+  return '未见关联买入'
+}
 const categories=[['approved','通过'],['wait','等条件'],['rejected','未通过'],['pending','未完成']]
 const percent=(a,b)=>b?(100*a/b).toFixed(1)+'%':'—'
 const label=day=>day.slice(4,6)+'/'+day.slice(6)
@@ -51,12 +66,24 @@ onBeforeUnmount(cancel)
         <span v-else>{{totals.planned?'本期计划均已出结论。':'本期没有送审候选。'}}</span>
         <button class="toggle" :aria-expanded="expanded" @click="expanded=!expanded">{{expanded?'收起明细':'按日查看'}} {{expanded?'−':'＋'}}</button>
       </div>
+      <div v-if="totals.approved && receipts.length" class="linked">
+        <b>已核对 {{receipts.length}}/{{totals.approved}} 项批准</b>
+        <span>有关联买入 {{receipts.filter(a=>a.buys>0).length}} 项</span>
+        <span v-if="noSession" class="warn">{{noSession}} 项未覆盖常规交易时段</span>
+      </div>
+      <p v-if="totals.approved>receipts.length && !loading">有 {{totals.approved-receipts.length}} 项批准暂未匹配到复盘记录，不计作未成交。</p>
       <ul v-if="expanded">
         <li v-for="r in rows" :key="r.screen_id">
           <div class="date">{{label(r.day)}} <small>#{{r.screen_id}}</small></div>
           <div v-if="r.planned" class="counts">完成 {{r.completed}}/{{r.planned}}　通过 {{r.approved}} · 等条件 {{r.wait}} · 未通过 {{r.rejected}}</div>
           <div v-else class="counts">计划 0 项</div>
           <div :class="{warn:r.pending}">{{hint(r)}}</div>
+          <div class="receipt" v-for="a in links.get(r.screen_id)" :key="a.id">
+            <b>#{{a.id}} {{a.name || a.symbol}}</b>
+            <span>{{stamp(a.finished_at)}} 通过 → {{stamp(a.end_at)}} {{endLabel[a.window]}}</span>
+            <span v-if="!a.has_session" class="warn">未覆盖常规交易时段</span>
+            <span>{{receiptLabel(a)}}</span>
+          </div>
           <details v-if="r.pending">
             <summary>未完成 {{r.pending}} 项 · 查看代码</summary>
             <div class="symbols">{{r.pending_symbols.join('　')}}</div>
@@ -66,6 +93,7 @@ onBeforeUnmount(cancel)
       <p v-if="signalDays">
         {{signalDays}} 个收盘时段出现 402（模型余额或额度不足）。同期系统记录涵盖全站 15:05–17:00 的调用，不能据此判定个股失败原因。
       </p>
+      <p v-if="expanded && receipts.length">按本账户最近 20 次批准核对会议号和代码。时间为北京时间，按当前有效期和工作日估算，未扣节假日。</p>
       <p v-if="expanded">按收盘时保存的批次统计，同批同股只算一次。等条件计入已完成；通过率不代表交易胜率。</p>
       <p v-if="value.usage==='partial'||value.usage==='unavailable'" class="warn">系统用量记录{{value.usage==='unavailable'?'不可用':'不完整'}}，不能排除其他调用失败。</p>
     </template>
@@ -91,6 +119,9 @@ onBeforeUnmount(cancel)
 .batches ul{list-style:none;margin:8px 0;padding:0}
 .batches li{display:grid;grid-template-columns:100px minmax(245px,1.1fr) 1fr;gap:6px 12px;padding-bottom:9px}
 .batches details{grid-column:2/-1;font-size:12px}
+.linked,.receipt{display:flex;align-items:center;flex-wrap:wrap;gap:4px 15px;background:var(--desk-field);padding:8px 10px;border-radius:6px;font-size:12px;line-height:1.55;overflow-wrap:anywhere;color:var(--desk-muted)}
+.linked b,.receipt b{color:var(--desk-text)}
+.receipt{grid-column:2/-1}
 .symbols{overflow-wrap:anywhere;line-height:1.85;margin-top:4px}
 @media(max-width:790px){
   .summary{grid-template-columns:1fr auto;gap:13px}
@@ -98,6 +129,7 @@ onBeforeUnmount(cancel)
   .rail{margin-bottom:7px}
   .score:last-child{text-align:right}
   .batches li{grid-template-columns:1fr;gap:5px}
-  .batches details{grid-column:1}
+  .batches details,.receipt{grid-column:1}
+  .receipt b{width:100%}
 }
 </style>

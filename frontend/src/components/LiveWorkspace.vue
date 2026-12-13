@@ -92,8 +92,11 @@ onBeforeUnmount(()=>{alive=false;stopRead?.();clearInterval(timer);cancel();post
 </script>
 <template>
   <CockpitHero v-if="value && page==='home'" :data="value" :account="account" :stale="!!error"/>
-  <BatchHistory v-if="page==='reviews' && value" :account="account" :snapshot="value"/>
-  <ApprovalOutcomes v-if="page==='reviews' && value" :account="account" :snapshot="value"/>
+  <ApprovalOutcomes v-if="page==='reviews' && value" :account="account" :snapshot="value">
+    <template #before="{outcomes}">
+      <BatchHistory :account="account" :snapshot="value" :outcomes="error ? null : outcomes"/>
+    </template>
+  </ApprovalOutcomes>
   <section class="panel" aria-labelledby="workspace-title">
     <div class="panel-head"><div><h2 id="workspace-title">{{title[page]}}</h2><small v-if="page==='screen'">选股时间：{{value?.latest?.ts || (value?'暂无记录':'—')}} · 查看记录不触发选股</small><small v-else-if="page==='reviews'">最近 50 条记录按股票分组 · 展开查看每次会议</small><small v-else>{{page==='home'?'服务器时间：'+(systemHint || '—'):'当前账户最近 200 条成交'}}</small></div><button type="button" class="reload" :disabled="loading" @click="refresh">{{loading?'读取中…':'刷新'}}</button></div>
     <p v-if="error" class="notice error" role="alert">{{error}} {{value?'以下保留前次读取的结果。':''}} 页面可见时每 10 分钟重新读取，不会重新提交审核。 <a v-if="error.includes('登录已过期')" href="/login?next=v2">重新登录</a></p>

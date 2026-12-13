@@ -190,6 +190,7 @@ def batch_history(account):
             if any(not isinstance(c, dict) or not isinstance(c.get("symbol"), str)
                    or not re.fullmatch(r"(?:sh|sz|bj)[0-9]{6}", c["symbol"]) for c in picks):
                 raise ValueError
+            approval_refs = []
             for sym in _symbols(part):
                 record = part["results"].get(sym)
                 if record is None:
@@ -197,10 +198,19 @@ def batch_history(account):
                 if (not isinstance(record, dict) or (record.get("status"), record.get("decision")) not in
                         (("approved", "buy"), ("approved", "add"), ("rejected", "wait"), ("rejected", "pass"))):
                     raise ValueError
+                # 老检查点缺少会议号时保留原有统计，不用同股最近一次批准冒充本批结果。
+                rid = record.get("run_id")
+                if record["status"] == "approved" and type(rid) is int and 0 < rid <= 2**53 - 1:
+                    approval_refs.append(dict(symbol=sym, run_id=rid))
             counts, pending = _batch_counts(part)
             counts["pending"] = len(pending)
             row = dict(counts, day=day, screen_id=sid, pending_symbols=pending,
                        stopped=st["status"] == "exhausted", probe_402=st.get("probe_code") == 402)
+            started = part.get("started_at")
+            # 仅原批次当天有效的起始时间可用于关联；缺失时仍保留批次统计。
+            if (type(started) in (int, float) and now.timestamp() - 30 * 86400 <= started <= now.timestamp()
+                    and market.datetime.fromtimestamp(started, market.CN_TZ).strftime("%Y%m%d") == day):
+                row.update(started_at=started, approval_refs=approval_refs)
             items.append(row)
             seen.add(sid)
             for key in totals:

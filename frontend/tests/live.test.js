@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {createLiveApi,createRetryGate,explainFailure,reviewState,canRetry,mergedReviews,newestBySymbol} from '../src/live-api.js'
+import {linkBatchApprovals,createLiveApi,createRetryGate,explainFailure,reviewState,canRetry,mergedReviews,newestBySymbol} from '../src/live-api.js'
 const reply=(val,status=200)=>({ok:status>=200 && status<300,status,json:async()=>val})
 const fixture=(respond,token='')=>{
   const calls=[]
@@ -109,4 +109,19 @@ test('收盘历史仅 GET，跨盘、重复批次、分项不符、未完成代�
     data.items=items;await assert.rejects(api.closeHistory('paper'),/统计不完整/)
   }
   assert(calls.every(c=>c.method==='GET'&&c.path.startsWith('/api/recovery/history?account=')))
+})
+
+test('按账户、原批时间、代码和会议号关联，漏项及冲突不推断为未成交',()=>{
+  const ref={symbol:'sh600001',run_id:123}
+  const r={screen_id:27,day:'20261211',started_at:1796972830,approved:1,pending_symbols:[],approval_refs:[ref]}
+  const item={id:123,symbol:ref.symbol,finished_at:1796975064,window:'expired',has_session:false,buys:0}
+  const h={account:'paper',items:[r]},o={account:'paper',items:[item]}
+  assert.deepEqual(linkBatchApprovals(h,o).get(27),[item])
+  for(const bad of [null,{...o,account:'live'},{...o,items:[]},...[{symbol:'sz000001'},{id:124},
+    {finished_at:r.started_at-1},{finished_at:item.finished_at+86400}].map(x=>({...o,items:[{...item,...x}]}))])
+    assert.equal(linkBatchApprovals(h,bad).size,0)
+  for(const patch of [{started_at:null},{approval_refs:undefined},{approval_refs:[null,null]},
+      {pending_symbols:[ref.symbol]},{approval_refs:[ref,ref],approved:2}])
+    assert.equal(linkBatchApprovals({...h,items:[{...r,...patch}]},o).size,0)
+  assert.equal(linkBatchApprovals({...h,items:[r,{...r,screen_id:28}]},o).size,0)
 })

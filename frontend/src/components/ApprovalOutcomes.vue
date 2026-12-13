@@ -38,6 +38,7 @@ watch(()=>props.snapshot,refresh,{immediate:true})
 onBeforeUnmount(cancel)
 </script>
 <template>
+  <slot name="before" :outcomes="error || loading ? null : value"/>
   <section class="panel follow" aria-label="批准后复盘">
     <header><h2>批准后复盘</h2><small>{{paper?'模拟盘':'实盘回填'}} · 最近 20 次批准</small></header>
     <p v-if="error" class="warn" role="status">暂时无法核对成交，{{value?'下方为上次记录。':'未按零计算。'}} <button @click="refresh" :disabled="loading">重新读取</button></p>
