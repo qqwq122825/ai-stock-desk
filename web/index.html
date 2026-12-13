@@ -921,11 +921,11 @@ let BT=null;
 async function pageBacktest(){
   const s=(await api('/api/strategies')).filter(x=>x.backtestable);
   const cur=BT||{strategy:'resonance'};
-  $app('backtest').innerHTML=`<div class="card" style="margin-bottom:14px"><h3>策略回测（日K，信号次日开盘成交，含费用/一手/涨跌停）</h3>
+  $app('backtest').innerHTML=`<div class="card" style="margin-bottom:14px"><h3>策略回测（日K，含费用与整手约束）</h3>
   <div class="row"><select id="bts">${s.map(x=>`<option value="${x.name}" ${x.name==cur.strategy?'selected':''}>${esc(x.label)}</option>`).join('')}<option value="__all">全部日线策略对比</option></select>
   <input id="btsym" placeholder="代码，逗号分隔；留空=全部自选" style="width:260px"><label>回测天数</label><input id="btd" type="number" value="500" style="width:80px">
   <button class="pri" onclick="runBT()">开始回测</button><span class="mute" id="btmsg"></span></div>
-  <div class="mute" style="margin-top:6px"><small>参数取自「策略」页当前设置${BT&&BT.params?'（已带入：'+esc(JSON.stringify(BT.params))+'）':''}。历史表现不代表未来，主要用来比较策略、发现明显无效的参数。</small></div></div>
+  <div class="mute" style="margin-top:6px"><small>买入仅尝试下一根开盘；卖出受阻则等到首个可卖开盘，期末未卖按收盘价计值。无历史涨跌停价时按板块估算，可能缺少历史 ST、除权等信息。<br>参数取自「策略」页当前设置${BT&&BT.params?'（已带入：'+esc(JSON.stringify(BT.params))+'）':''}。历史表现不代表未来，主要用来比较策略、发现明显无效的参数。</small></div></div>
   <div id="btout"></div>`;
 }
 async function runBT(){
@@ -936,14 +936,14 @@ async function runBT(){
     try{all.push(await post('/api/backtest',{strategy:nm,symbols:syms,days,params}))}catch(e){}}
   $('#btmsg').textContent='';
   const sumRows=all.filter(r=>r.summary).map(r=>r.summary);
-  let html=`<div class="card" style="margin-bottom:14px"><h3>汇总</h3><div class="scroll"><table><tr><th>策略</th><th class="n">股票数</th><th class="n">平均收益</th><th class="n">买入持有</th><th class="n">超额</th><th class="n">平均最大回撤</th><th class="n">总交易</th><th class="n">跑赢持有</th></tr>
+  let html=`<div class="card" style="margin-bottom:14px"><h3>汇总</h3><div class="scroll"><table><tr><th>策略</th><th class="n">股票数</th><th class="n">平均收益</th><th class="n">买入持有</th><th class="n">超额</th><th class="n">平均最大回撤</th><th class="n">已平仓</th><th class="n">卖出受阻（次）</th><th class="n">期末待卖（只）</th><th class="n">跑赢持有</th></tr>
    ${sumRows.map(x=>`<tr><td>${esc(x.label)}</td><td class="n">${x.symbols}</td><td class="n ${pc(x.avg_return_pct)}">${sg(x.avg_return_pct)}%</td><td class="n ${pc(x.avg_buy_hold_pct)}">${sg(x.avg_buy_hold_pct)}%</td>
-   <td class="n ${pc(x.avg_excess_pct)}">${sg(x.avg_excess_pct)}%</td><td class="n down">${f2(x.avg_max_drawdown_pct)}%</td><td class="n">${x.total_trades}</td><td class="n">${x.beat_buy_hold}/${x.symbols}</td></tr>`).join('')}</table></div></div>`;
+   <td class="n ${pc(x.avg_excess_pct)}">${sg(x.avg_excess_pct)}%</td><td class="n down">${f2(x.avg_max_drawdown_pct)}%</td><td class="n">${x.total_trades}</td><td class="n">${x.blocked_sells??"—"}</td><td class="n">${x.pending_exits??"—"}</td><td class="n">${x.beat_buy_hold}/${x.symbols}</td></tr>`).join('')}</table></div></div>`;
   if(all.length==1){const r=all[0];
     html+=`<div class="grid g21"><div class="card"><h3>分股票结果</h3><div class="scroll"><table><tr><th>股票</th><th>区间</th><th class="n">收益</th><th class="n">持有</th><th class="n">回撤</th><th class="n">交易</th><th class="n">胜率</th><th class="n">平均每笔</th><th class="n">平均持股天数</th><th class="n">费用</th></tr>
     ${r.results.map((x,i)=>x.error?`<tr><td>${x.symbol}</td><td colspan=9 class="up">${esc(x.error)}</td></tr>`:`<tr class="click" onclick="btCurve(${i})"><td>${x.symbol}</td><td class="mute">${x.start}~${x.end}</td><td class="n ${pc(x.return_pct)}">${sg(x.return_pct)}%</td><td class="n ${pc(x.buy_hold_pct)}">${sg(x.buy_hold_pct)}%</td>
      <td class="n">${f2(x.max_drawdown_pct)}%</td><td class="n">${x.trades}</td><td class="n">${x.win_rate_pct??'--'}%</td><td class="n ${pc(x.avg_pnl_pct)}">${sg(x.avg_pnl_pct)}%</td><td class="n">${x.avg_hold_days??'--'}</td><td class="n">${f2(x.fees)}</td></tr>`).join('')}</table></div></div>
-    <div class="card"><h3>资金曲线 <small class="mute" id="btname"></small></h3><div id="btc" class="chart"></div><h3 style="margin-top:10px">最近成交</h3><div id="btlog" class="list" style="max-height:260px;overflow:auto"></div></div></div>`;
+    <div class="card"><h3>资金曲线 <small class="mute" id="btname"></small></h3><div id="btc" class="chart"></div><div id="btexit" class="mute"></div><h3 style="margin-top:10px">最近成交</h3><div id="btlog" class="list" style="max-height:260px;overflow:auto"></div></div></div>`;
     window._bt=r}
   $('#btout').innerHTML=html;if(all.length==1)btCurve(all[0].results.findIndex(x=>!x.error));
 }
@@ -951,7 +951,11 @@ function btCurve(i){const r=window._bt&&window._bt.results[i];if(!r||r.error)ret
   const c=echarts.getInstanceByDom($('#btc'))||mkChart($('#btc'));
   c.setOption({backgroundColor:'transparent',grid:{left:60,right:12,top:12,bottom:26},tooltip:{trigger:'axis'},xAxis:{type:'category',data:r.curve.map(p=>p.t),axisLabel:{color:'#8b98a8'}},
    yAxis:{scale:true,splitLine:{lineStyle:{color:'#2a3442'}}},series:[{type:'line',data:r.curve.map(p=>p.equity),showSymbol:false,lineStyle:{color:'#e9b949'}}]},true);
-  $('#btlog').innerHTML=r.trade_log.slice().reverse().map(t=>`<div><span class="mute num">${t.date}</span> ${SIDE[t.side]} <span class="num">${f2(t.price,3)}×${t.shares}</span> ${t.pnl!=null?`<span class="num ${pc(t.pnl)}">${sg(t.pnl_pct)}%</span>`:''}<br><small class="mute">${esc(t.why)}</small></div>`).join('')||'<div class="empty">无成交</div>'}
+  const pending=r.pending_exit;
+  $('#btexit').textContent=pending
+    ? `期末待卖 · ${pending.signal_date} 发出信号（${pending.why}） · ${pending.blocked_opens?'已受阻 '+pending.blocked_opens+' 次，最近：'+pending.last_blocked:'尚无下一根开盘'}`
+    : (r.holding_at_end?'期末持仓':'期末空仓');
+  $('#btlog').innerHTML=r.trade_log.slice().reverse().map(t=>`<div><span class="mute num">${t.date}</span> ${SIDE[t.side]} <span class="num">${f2(t.price,3)}×${t.shares}</span> ${t.pnl!=null?`<span class="num ${pc(t.pnl)}">${sg(t.pnl_pct)}%</span>`:''}<br><small class="mute">${esc(t.why)}${t.blocked_opens?" · "+esc(t.signal_date)+" 发出，受阻 "+t.blocked_opens+" 次后成交":""}</small></div>`).join('')||'<div class="empty">无成交</div>'}
 async function saveStrat(n){const p={};document.querySelectorAll(`[data-s="${n}"]`).forEach(i=>p[i.dataset.k]=isNaN(+i.value)?i.value:+i.value);
   await post('/api/strategies',{name:n,enabled:$('#en_'+n).checked,params:p,cooldown_min:+$('#cd_'+n).value});toast('已保存并重新加载策略')}
 
