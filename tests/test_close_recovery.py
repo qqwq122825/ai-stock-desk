@@ -469,6 +469,155 @@ class TestDailyCheckpointRecovery(Base):
         self.assertIn("可能在下个交易时段前到期", recap)
         self.assertNotIn("会自动买入", recap)
 
+    def ten_candidates(self):
+        self.cfg["screener"].update(committee_top=10, committee_parallel=3)
+        self.cands[:] = [dict(self.cands[0], symbol="sz%06d" % n, rank=n) for n in range(1,11)]
+
+    def test_isolated_quote_failure_saves_before_continuing_and_only_retries_missing(self):
+        self.ten_candidates()
+        self.setup_scheduler()
+        seen = []
+        def review(sym,*args,**kwargs):
+            n = int(sym[2:])
+            seen.append(n)
+            if n == 6 and seen.count(6) == 1:
+                raise daily.committee.MarketDataUnavailable()
+            if n == 7:
+                saved = self.job.read_state(self.date.strftime("%Y%m%d"))
+                part = saved["checkpoint"]["accounts"]["paper"]
+                self.assertEqual(part["summary"]["failure_kinds"], {"sz000006":"market"})
+                self.assertEqual(len(part["results"]),5)
+            return self.result(n,"rejected")
+        with patch.object(daily.committee,"run_builtin",side_effect=review), \
+                patch.object(daily.committee,"required_market_data",side_effect=[
+                    daily.committee.MarketDataUnavailable(), ({"price":10},[{}])]) as quotes:
+            st = self.tick()
+            part = st["checkpoint"]["accounts"]["paper"]
+            self.assertEqual(st["status"],"retry_wait")
+            self.assertEqual(len(part["results"]),9)
+            self.assertEqual(part["summary"]["deferred_symbols"],[])
+            self.assertEqual(seen[6:], [7,8,9,10])
+            self.assertEqual(self.tick(10)["status"],"retry_wait")
+            self.short.assert_not_called()
+            self.short.return_value={"ok":True}
+            self.assertEqual(self.tick(10)["status"],"done")
+            self.assertEqual([x.args[0] for x in quotes.call_args_list],["sz000006"]*2)
+            self.assertEqual(sorted(seen),sorted(list(range(1,11))+[6]))
+            self.assertEqual(self.mocks[2].call_count,1)
+            self.assertFalse(db.one("SELECT 1 FROM orders"))
+            self.assertFalse(db.one("SELECT 1 FROM trades"))
+
+    def test_second_failure_in_serial_tail_stops_all_later_work(self):
+        self.ten_candidates()
+        for failure in (daily.committee.BalanceUnavailable(), daily.committee.MarketDataUnavailable(),
+                        RuntimeError("unknown"), {"status":"error","summary":"fixture"}):
+            with self.subTest(failure=type(failure).__name__):
+                self.checkpoint={}
+                calls=[]
+                def review(sym,*args,**kwargs):
+                    n=int(sym[2:])
+                    calls.append(n)
+                    if n==6: raise daily.committee.MarketDataUnavailable()
+                    if n==7:
+                        if isinstance(failure,Exception): raise failure
+                        return failure
+                    return self.result(n,"rejected")
+                with patch.object(daily.committee,"run_builtin",side_effect=review):
+                    out=self.run_close()
+                self.assertEqual(sorted(calls),list(range(1,8)))
+                self.assertEqual(out["deferred_symbols"],["sz000008","sz000009","sz000010"])
+                self.assertEqual(len(out["reviewed"]),5)
+
+    def test_cached_peer_is_not_evidence_of_market_recovery(self):
+        self.ten_candidates()
+        self.checkpoint = {"account_order":["paper"],"accounts":{"paper":{
+            "screen":self.screen, "started_at":market.now().timestamp(), "picked":self.cands,
+            "results":{self.cands[n]["symbol"]:self.result(n+1,"rejected") for n in (0,1)}}}}
+        with patch.object(daily.committee,"run_builtin",side_effect=daily.committee.MarketDataUnavailable()) as run:
+            out=self.run_close()
+        self.assertEqual(run.call_count,1)
+        self.assertEqual(len(out["deferred_symbols"]),7)
+
+    def test_cannot_continue_if_checkpoint_fails_after_isolating_market_fault(self):
+        self.ten_candidates()
+        def save():
+            if self.checkpoint.get("accounts",{}).get("paper",{}).get("summary"):
+                raise OSError("snapshot error")
+        def review(sym,*args,**kwargs):
+            if sym=="sz000001": raise daily.committee.MarketDataUnavailable()
+            return self.result(int(sym[2:]),"rejected")
+        with patch.object(daily.committee,"run_builtin",side_effect=review) as run:
+            with self.assertRaises(daily.CheckpointError):
+                daily.run_daily_close(checkpoint=self.checkpoint,save_checkpoint=save)
+            self.assertEqual(run.call_count,3)
+
+    def test_real_batch_402_in_tail_does_not_fan_out_to_remaining_stocks(self):
+        from core import committee,operations
+        self.ten_candidates()
+        self.cfg["screener"]["committee_parallel"]=2
+        self.cfg["committee"]["debate_rounds"]=1
+        entered=[]
+        def dossier(sym,*args):
+            entered.append(sym)
+            if sym=="sz000002": raise committee.MarketDataUnavailable()
+            return dict(account={},risk_limits={},market_regime={},fundamentals={},existing_plan=None)
+        err=HTTPError("https://fixture.invalid",402,"fixture",{},None)
+        self.addCleanup(err.close)
+        def chat(*args):
+            if "sz000003" in entered: raise err
+            return json.dumps(dict(stance="中性",summary="fixture",veto=False,decision="wait"))
+        with patch.object(committee,"load_config",return_value=self.cfg), \
+                patch.object(committee,"build_dossier",side_effect=dossier), \
+                patch.object(operations,"failure") as failed,patch.object(operations,"success"), \
+                patch.object(llm,"chat",side_effect=chat):
+            out=self.run_close()
+        self.assertEqual(sorted(entered),["sz000001","sz000002","sz000003"])
+        self.assertEqual(out["failure_kinds"],{"sz000002":"market","sz000003":"balance"})
+        self.assertEqual(len(out["deferred_symbols"]),7)
+        failed.assert_called_once()
+
+    def test_isolation_never_crosses_cutoff_or_revoked_account(self):
+        self.ten_candidates()
+        for mode in ("cutoff", "revoked", "disabled"):
+            with self.subTest(mode=mode):
+                self.checkpoint = {}
+                self.cfg["ai"]["accounts"] = ["paper"]
+                self.cfg["screener"]["auto_daily"] = True
+                self.mocks[3].return_value = self.mocks[3].return_value.replace(hour=15,minute=5)
+                def save():
+                    if self.checkpoint.get("accounts", {}).get("paper", {}).get("summary"):
+                        if mode == "cutoff":
+                            self.mocks[3].return_value = self.mocks[3].return_value.replace(hour=17)
+                        elif mode == "revoked":
+                            self.cfg["ai"]["accounts"] = []
+                        else:
+                            self.cfg["screener"]["auto_daily"] = False
+                def review(sym,*args,**kwargs):
+                    if sym == "sz000001":
+                        raise daily.committee.MarketDataUnavailable()
+                    return self.result(int(sym[2:]),"rejected")
+                with patch.object(daily.committee,"run_builtin",side_effect=review) as run:
+                    out = daily.run_daily_close(checkpoint=self.checkpoint,save_checkpoint=save)
+                self.assertEqual(run.call_count,3)
+                self.assertTrue(out["errors"])
+                self.assertFalse(self.checkpoint["accounts"]["paper"].get("complete"))
+
+    def test_missing_quotes_do_not_expand_live_or_outage_batches(self):
+        self.ten_candidates()
+        self.cfg["ai"]["accounts"] = ["paper","live"]
+        for account in ("paper","live"):
+            with self.subTest(account=account):
+                def review(sym,*args,**kwargs):
+                    if account=="paper" or sym=="sz000001":
+                        raise daily.committee.MarketDataUnavailable()
+                    return self.result(int(sym[2:]),"rejected")
+                with patch.object(daily.committee,"run_builtin",side_effect=review) as run:
+                    out = daily._close_one(account,checkpoint={},save_checkpoint=lambda:None,
+                                           batch=daily.committee.ReviewBatch())
+                self.assertEqual(run.call_count,3)
+                self.assertEqual(len(out["deferred_symbols"]),7)
+                self.assertEqual(len(out["reviewed"]),0 if account=="paper" else 2)
+
     def test_first_402_stops_three_concurrent_committees_and_reset_resumes(self):
         from core import committee, operations
         self.cfg["screener"].update(committee_top=3, committee_parallel=3)

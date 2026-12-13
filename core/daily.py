@@ -207,24 +207,29 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
                 raise RuntimeError("已超出当天收盘恢复窗口")
             cached = cp.get("results", {}).get(c["symbol"])
             if cached:
-                return c, cached
+                return cached, False
             # 已落库但检查点尚未来得及保存的最终结论也不重复调用模型。
             finished = finished_reviews(account, [c["symbol"]], cp["started_at"], now)
             if c["symbol"] in finished:
-                return c, finished[c["symbol"]]
+                return finished[c["symbol"]], False
         say("委员会审核 %s %s（选股第%d名 %.1f分）…" % (c["name"], c["symbol"], c["rank"], c["score"]))
         options = {"batch": batch} if batch is not None else {}
-        return c, committee.run_builtin(c["symbol"], account, "open", trigger="每日收盘自动", **options)
+        return committee.run_builtin(c["symbol"], account, "open", trigger="每日收盘自动", **options), True
     from concurrent.futures import ThreadPoolExecutor, as_completed
     par = max(1, int(cfg["screener"].get("committee_parallel", 3)))
     with ThreadPoolExecutor(max_workers=par) as ex:
-        # 分批而非一次排满：故障/检查点写失败后不继续启动剩余收费审核。
-        for offset in range(0, len(picked), par):
-            futs = {ex.submit(review, c): c for c in picked[offset:offset + par]}
+        # 只把本次真实完成的其他股票作为行情可用的旁证，缓存和已落库结论不能证明当前可用。
+        fresh = set()
+        offset, isolated = 0, False
+        while offset < len(picked):
+            width = 1 if isolated else par
+            group = picked[offset:offset + width]
+            offset += len(group)
+            futs = {ex.submit(review, c): c for c in group}
             for fu in as_completed(futs):
                 c = futs[fu]
                 try:
-                    _, r = fu.result()
+                    r, ran = fu.result()
                     if r.get("status") not in ("approved", "rejected"):
                         summary["failure_kinds"][c["symbol"]] = "other"
                         summary["errors"].append("%s: %s" % (c["symbol"], r.get("summary", "委员会调用失败")))
@@ -234,6 +239,8 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
                     item = {"symbol": c["symbol"], "name": c["name"], "rank": c["rank"], "run_id": r["run_id"],
                             "decision": r.get("decision"), "summary": r.get("summary", "")[:120]}
                     summary["reviewed"].append(item)
+                    if ran:
+                        fresh.add(c["symbol"])
                     if r["status"] == "approved":
                         summary["approved"].append(item)
                         note = an + "委员会#%d通过：入场≤%s 止损%s 目标%s" % (r["run_id"], r.get("entry_max"),
@@ -255,8 +262,18 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
                 if cp is not None:
                     save()
             if cp is not None and summary["errors"]:
+                failures = summary["failure_kinds"]
+                # 仅模拟盘自动任务：孤立的一只缺行情不挡住整批。先写检查点，再按原排名单只推进；
+                # 任何新增故障（含第二只行情失败）、无独立成功证据、402 或未知错误仍停止。
+                if (account == "paper" and batch is not None and len(summary["errors"]) == 1
+                        and set(failures.values()) == {"market"} and fresh.difference(failures)):
+                    if offset < len(picked) and not isolated:
+                        cp["summary"] = summary
+                        save()
+                        isolated = True
+                    continue
                 # 重试时后面的小组可能含已保存的结果；不能把这些结论记作未启动。
-                deferred = [x["symbol"] for x in picked[offset + par:] if x["symbol"] not in cp["results"]]
+                deferred = [x["symbol"] for x in picked[offset:] if x["symbol"] not in cp["results"]]
                 summary["deferred_symbols"] = deferred
                 summary["errors"] += ["%s: 前批故障，尚未审核" % sym for sym in deferred]
                 break
