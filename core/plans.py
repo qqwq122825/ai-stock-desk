@@ -6,7 +6,7 @@
 监控每轮检查（engine 调用 check_all）：
   stop_loss 跌破止损价（紧急；模拟盘可自动卖）· target 到达目标价 · trailing 从高点回撤
   time_stop 持有超期仍没涨 · invalidation 失效条件（收盘跌破/盘中跌破/均线破位/主力连续流出/出货特征/利空）
-触发后：推送 + 写信号 + 唤醒 AI 复核（波段：除硬止损外不自动卖）。同一检查项每天只触发一次。
+触发后：推送 + 写信号 + 唤醒 AI 复核（波段：除硬止损外不自动卖）。同一检查项每天只提醒一次；模拟盘无买盘时允许按新行情复核。
 
 情绪短线（plan.style=momentum）——卖得比别人快，下面这些都直接自动卖（模拟盘；实盘生成待确认卖单）：
   stop_loss 硬止损 −4% · trailing 浮盈 5% 后回撤 3% · gap_fail 早盘冲高回落/高开低走
@@ -16,6 +16,7 @@
 """
 import json
 import logging
+import math
 import time
 
 from . import db, indicators, market
@@ -222,7 +223,41 @@ def _sector_pct(sym, name=""):
         return None
 
 
-def check_all(quotes, intel_map=None, kline_fn=None, positions=None):
+def _paper_quote_current(q, symbol, today):
+    """模拟计划按触发时的同一份盘口撮合，不用昨日或已经过时的价格。"""
+    if not q or q.get("suspended") or q.get("symbol") != symbol or q.get("date") != today:
+        return False
+    try:
+        stamp = q["time"]
+        if not isinstance(stamp, str) or len(stamp) != 14 or not stamp.startswith(today.replace("-", "")):
+            return False
+        quoted = market.datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=market.CN_TZ)
+        age = market.now().timestamp() - quoted.timestamp()
+        return (0 <= age <= 20 and math.isfinite(q["price"]) and q["price"] > 0
+                and math.isfinite(q["bid1"]) and q["bid1"] >= 0)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def paper_sale_ready(hit, quote):
+    """逐笔执行前再校验，防止前面其他持仓的计算耗时使快照过期。"""
+    plan = hit["plan"]
+    if plan["account"] != "paper" or not hit["auto_sell"] or not hit["position"].get("sellable"):
+        return False
+    today = market.today_str()
+    checks = plan["checks"]
+    if checks.get(hit["key"]) != today:
+        return False
+    if _paper_quote_current(quote, plan["symbol"], today) and quote["bid1"] > 0 and market.is_market_open():
+        return True
+    # 此时尚未尝试撮合。保留复核资格，不能把提交结果未知的异常当作未成交。
+    checks.setdefault("_paper_wait", {})[hit["key"]] = today
+    db.run("UPDATE plans SET checks=? WHERE id=? AND status='active' AND account='paper'",
+           (json.dumps(checks), plan["id"]))
+    return False
+
+
+def check_all(quotes, intel_map=None, kline_fn=None, positions=None, *, paper_auto=False):
     """返回触发列表 [{plan, key, level, message, auto_sell}]，并记录当日已触发避免重复。"""
     from . import news
     intel_map = intel_map or {}
@@ -233,6 +268,9 @@ def check_all(quotes, intel_map=None, kline_fn=None, positions=None):
         q = quotes.get(p["symbol"])
         ps = pos.get((p["account"], p["symbol"]))
         if not q or q.get("suspended") or not ps:
+            continue
+        paper = paper_auto and p["account"] == "paper"
+        if paper and not _paper_quote_current(q, p["symbol"], today):
             continue
         price = q["price"]
         mom = (p.get("style") or "swing") == "momentum"
@@ -288,19 +326,35 @@ def check_all(quotes, intel_map=None, kline_fn=None, positions=None):
                 hits.append(("inv%d_%s" % (i, t), "important", "失效条件触发：%s" % desc, False))
         changed = False
         sold = False
+        # checks[key] 仍只表示当天告警。另存无买盘的检查项，不保存价格、数量或待发订单。
+        waiting = p["checks"].get("_paper_wait") if paper else None
+        waiting = {k: v for k, v in waiting.items() if v == today} if isinstance(waiting, dict) else {}
         for key, level, msg, auto in hits:
-            if p["checks"].get(key) == today:
+            retry = paper and auto and waiting.get(key) == today
+            if p["checks"].get(key) == today and not retry:
                 continue
+            blocked = False
             if auto:
-                if p["account"] == "paper" and not ps.get("sellable") and key != "stop_loss":
-                    continue          # T+1 今天买的卖不了：不消耗这次检查，明天还能触发
+                if p["account"] == "paper" and not ps.get("sellable") and (key != "stop_loss" or retry):
+                    continue          # T+1 不补单；首次硬止损仍告警
+                blocked = paper and bool(ps.get("sellable")) and q["bid1"] <= 0
+                if retry and (blocked or sold):
+                    continue
+                if blocked:
+                    waiting[key] = today
                 if sold:
                     auto = False      # 同一轮只自动卖一次，其余的只提醒
                 sold = sold or auto
             p["checks"][key] = today
             changed = True
             out.append({"plan": p, "position": ps, "key": key, "level": level, "message": msg, "auto_sell": auto,
-                        "price": price, "name": q["name"]})
+                        "price": price, "name": q["name"], "no_bid": blocked, "recheck": retry})
+        if paper and changed:
+            # 在尝试撮合前消费等待标记，执行结果不确定时绝不盲目重放。
+            if waiting and not (sold and q["bid1"] > 0):
+                p["checks"]["_paper_wait"] = waiting
+            else:
+                p["checks"].pop("_paper_wait", None)
         if changed:
             db.run("UPDATE plans SET checks=? WHERE id=?", (json.dumps(p["checks"]), p["id"]))
     return out

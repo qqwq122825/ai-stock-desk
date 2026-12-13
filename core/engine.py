@@ -354,17 +354,23 @@ class Monitor(threading.Thread):
                                "wake": cfg["ai"]["llm_on_alert"] and sig["side"] != "watch"
                                and sig["strength"] >= cfg["ai"]["llm_signal_min_strength"]})
         # 3) 持仓计划检查（止损/目标/移动止盈/时间止损/失效条件）
-        for t in plans.check_all(quotes, self.intel, self.kline, positions):
+        for t in plans.check_all(quotes, self.intel, self.kline, positions,
+                                 paper_auto=cfg["plans"]["auto_stop_loss_paper"]):
             p, ps, res = t["plan"], t["position"], ""
             if t["auto_sell"]:
                 try:
                     if p["account"] == "paper" and cfg["plans"]["auto_stop_loss_paper"]:
-                        if ps["sellable"] > 0:
+                        if t["no_bid"]:
+                            res = "无买盘，未成交；有买盘时按最新条件复核"
+                        elif ps["sellable"] <= 0:
+                            res = "今日买入 T+1 不可卖"
+                        elif not plans.paper_sale_ready(t, quotes[p["symbol"]]):
+                            res = "盘口过期或已休市，未成交；等待开市有效行情复核"
+                        else:
                             tr = broker.paper_execute(p["symbol"], "sell", ps["sellable"], source="plan",
+                                                      quote=quotes[p["symbol"]],
                                                       note="计划#%d %s" % (p["id"], t["message"]))
                             res = "模拟盘已自动卖出 %d 股 @ %.3f，盈亏 %.2f" % (tr["shares"], tr["price"], tr["pnl"] or 0)
-                        else:
-                            res = "今日买入 T+1 不可卖"
                     elif p["account"] == "live":
                         o = broker.create_live_order(p["symbol"], t["name"], "sell", ps["shares"], t["price"],
                                                      reason="计划#%d %s" % (p["id"], t["message"]), source="plan")
@@ -379,7 +385,7 @@ class Monitor(threading.Thread):
             alerts.append({"src": "📋持仓计划#%d(%s)" % (p["id"], "模拟" if p["account"] == "paper" else "实盘"),
                            "name": t["name"], "symbol": p["symbol"], "price": t["price"],
                            "pct": (quotes.get(p["symbol"]) or {}).get("pct", 0),
-                           "msg": t["message"] + (("；" + res) if res else ""), "wake": True})
+                           "msg": t["message"] + (("；" + res) if res else ""), "wake": not t["recheck"]})
         if not alerts:
             return
         lines = []
