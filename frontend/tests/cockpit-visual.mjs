@@ -48,6 +48,11 @@ const srv=http.createServer((req,res)=>{
     last_loop:Date.parse(scenario==='recovery'?'2026-12-01T16:15:00+08:00':'2026-12-01T08:45:00+08:00')/1000,started_at:1780000000,monitor:scenario==='offline'?'未运行':'运行中'}
   else if(url.pathname==='/api/autopilot'&&['live','paper'].includes(a))data={ai_accounts:['paper'],llm_enabled:true,market_open:false,trading_day:true,phase_note:scenario==='recovery'?'今天已收盘':'9:30 开盘后开始',
     today:scenario==='recovery'?{committee:6,approved:1,decisions:0}:{committee:0,approved:0,decisions:0},steps,
+    paper_brief:scenario==='offline'?null:{account:'paper',
+      items:[{id:57,at:1796000400,symbol:'sz000001',name:'远航样本',state:'rejected',side:'buy',denial:'entry',reason:'走势转强，等待回踩确认。'},
+        {id:56,at:1796000340,side:'buy',symbol:'sz000001',state:'referred',run:48}],
+      trade:{id:4,account:'paper',side:'sell',source:'plan',name:'演示持仓',symbol:'sh600694',price:12.325,shares:100,ts:1796000000,note:'跌破持仓计划的止损价'},
+      channels:{decision:{state:'after_balance',balance_at:1796000000,at:1796000600},committee:{state:'balance',at:1796000450,balance_at:1796000450}}},
     recovery:scenario==='recovery'&&a==='paper'?recovery:null}
   else if(url.pathname==='/api/overview')data={accounts:{paper,live},indexes:['data','recovery'].includes(scenario)?quotes:[]}
   else if(url.pathname==='/api/equity')data=a==='paper'?[100000,99800,100200,100150,100600,100450,101200,101400,101290,101750,101680,101090,100150,100415,100714,100200,101000,100900,101200,101450,101300,101610,102020,102400,102345.67].map((equity,i)=>({ts:Date.parse('2026-11-30T15:00:00+08:00')/1000-(24-i)*1800,equity})):[]
@@ -132,6 +137,13 @@ try{
   await until("document.body?.innerText.includes('102,345.67')")
   await js('document.fonts.ready.then(()=>true)');await bounds();await snap('desktop-paper')
   if(mode==='after'){
+    const brief=await js("document.querySelector('.paper-brief').innerText")
+    for(const word of ['决策速览','超过入场价上限','走势转强','持仓计划','100 股 × 12.325','402 后有成功调用','余额或额度不足'])assert(brief.includes(word),word)
+    const prior= requests.length
+    await js("document.querySelector('.paper-brief summary').click()")
+    await until("document.querySelector('.paper-brief').innerText.includes('已送审 #48')")
+    await js("document.querySelector('.paper-brief summary').click()")
+    assert.equal(requests.length,prior)
     const result=await js(`(()=>{
       const t=s=>document.querySelector(s)?.textContent.trim(), up=document.querySelector('.ck-quote .ck-up'),down=document.querySelector('.ck-quote .ck-down')
       const color=el=>(getComputedStyle(el).color.match(/\\d+/g)||[]).map(Number)
@@ -157,9 +169,11 @@ try{
     await until("document.querySelector('.ck-equity')?.textContent==='6,543.21'");await bounds()
     const text=await js('document.body.innerText')
     assert.match(text,/暂无可用指数行情/);assert.match(text,/只读/);assert(!text.includes('102,345.67'));assert.match(await js("document.querySelector('.ck-pnl').innerText"),/0\.00/);assert.match(await js("document.querySelector('.ck-pnl').innerText"),/—/);assert.equal(await js("document.querySelectorAll('.ck-quote').length"),0)
+    assert(!await js("document.querySelector('.paper-brief')!==null"))
     await snap('mobile-live');scenario='offline'
     await js("document.querySelector('a[href=\"#paper/home\"]').click()");await until("document.querySelector('.ck-flag')?.textContent==='监控未启动'")
     assert(!await js("document.querySelector('.ck-flag').textContent.includes('自动驾驶 · 开')"))
+    assert(await js("document.body.innerText.includes('决策速览暂不可用')"))
     scenario='recovery';await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'no-preference'}]});await call('Page.reload')
     await until("document.querySelector('.indices')")
     assert.equal(await js("document.querySelectorAll('.ck-quote').length"),4)

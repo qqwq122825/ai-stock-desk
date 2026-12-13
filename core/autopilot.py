@@ -7,6 +7,7 @@
 """
 import json
 import os
+import re
 import time
 
 from . import db, market
@@ -90,6 +91,142 @@ def timeline(account="paper", days=3, limit=200):
     return ev[:limit]
 
 
+def _short(text):
+    """仅展示简短的决策理由，不回传请求、服务异常或认证链接。"""
+    if not isinstance(text, str):
+        return ""
+    text = " ".join(text.split())
+    if re.search(r"https?://|bearer\s|sk-|token\s*[:=]|api[_ -]?key|密码|密钥", text, re.I):
+        return ""
+    return text[:160] + ("…" if len(text) > 160 else "")
+
+
+def _positive(value):
+    return type(value) is int and value > 0
+
+
+def _symbol(value):
+    return value if isinstance(value, str) and re.fullmatch(r"(sh|sz|bj)\d{6}", value) else ""
+
+
+def _recent_actions():
+    """限定账户和检索范围；无账户的观望不归给模拟盘。"""
+    out = []
+    for row in db.all("SELECT id,ts,payload,results,market_view FROM decisions ORDER BY id DESC LIMIT 30"):
+        if len(out) >= 3:
+            break
+        result = db.jloads(row["results"])
+        payload = db.jloads(row["payload"])
+        if not isinstance(result, dict) or not isinstance(payload, dict):
+            continue
+        acts, req = result.get("actions"), payload.get("actions", [])
+        if not isinstance(acts, list) or not isinstance(req, list) or result.get("decision_id") != row["id"]:
+            continue
+        if not all(isinstance(a, dict) for a in acts + req):
+            continue
+        base = {"id": row["id"], "at": row["ts"]}
+        for a in acts:
+            side = a.get("action")
+            if a.get("account") != "paper" or side not in ("buy", "sell"):
+                continue
+            sym = _symbol(a.get("symbol"))
+            item = dict(base, symbol=sym, side=side, name=_short(a.get("name"))[:22],
+                        reason=_short(a.get("reason")), state="unknown")
+            if a.get("status") == "filled":
+                trade = a.get("trade")
+                tid = trade.get("trade_id") if isinstance(trade, dict) else None
+                if sym and _positive(tid) and db.one(
+                        "SELECT id FROM trades WHERE id=? AND decision_id=? AND account='paper' AND source='ai' "
+                        "AND symbol=? AND side=?", (tid, row["id"], sym, side)):
+                    item.update(state="filled", trade_id=tid)
+            elif a.get("status") == "rejected":
+                src = a.get("denial_source")
+                item.update(state="rejected", denial=src if src in (
+                    "authorization", "confidence", "review", "entry", "risk", "execution") else "unknown")
+            elif a.get("status") == "committee_running" and _positive(a.get("committee_run")):
+                item.update(state="referred", run=a["committee_run"])
+            out.append(item)
+            if len(out) == 3:
+                break
+        if acts:
+            continue
+        if not req:
+            out.append(dict(base, state="general", reason=_short(row["market_view"])))
+        for a in req:
+            if len(out) == 3:
+                break
+            if str(a.get("action")).lower() != "hold":
+                continue
+            accounts = a.get("accounts")
+            if accounts is not None and (not isinstance(accounts, list) or "paper" not in accounts):
+                continue
+            out.append(dict(base, state="hold" if accounts else "general",
+                            symbol=_symbol(a.get("symbol")), reason=_short(a.get("reason"))))
+    return out
+
+
+def _last_auto_trade():
+    t = db.one("SELECT id,ts,account,name,symbol,side,shares,price,source,decision_id,note FROM trades "
+               "WHERE account='paper' AND ((source='ai' AND decision_id>0 AND side IN ('buy','sell')) "
+               "OR (source IN ('plan','rule') AND side='sell')) ORDER BY id DESC LIMIT 1")
+    if t:
+        t.update(note=_short(t["note"]), name=_short(t["name"])[:22], symbol=_symbol(t["symbol"]))
+    return t
+
+
+def _call_brief(now):
+    """近七天的全系统接口证据；不把连通测试、其他业务或单次成功算作补审。"""
+    from . import llm_usage
+    raw, partial = llm_usage._tail(384 * 1024)
+    latest, blocked = {}, {}
+    for line in raw.splitlines():
+        try:
+            row = json.loads(line)
+            ts, source, ok = row["ts"], row["source"], row["ok"]
+            if type(ts) not in (int, float) or not 0 < ts <= now:
+                raise ValueError
+            if ts < now - 7 * 86400:
+                continue
+            if type(ok) is not bool or not isinstance(source, str):
+                raise ValueError
+            if source not in llm_usage._sources or source.split(":")[0] not in ("decision", "committee"):
+                continue
+            group = source.split(":")[0]
+            code = row.get("status")
+            if code is not None and (type(code) is not int or not 100 <= code < 600 or (ok and not 200 <= code < 300)):
+                raise ValueError
+            state = "ok" if ok else "balance" if code == 402 else "failed"
+            if state == "balance":
+                blocked[group] = max(ts, blocked.get(group, 0))
+            if group not in latest or ts > latest[group]["at"] or (ts == latest[group]["at"] and not ok):
+                latest[group] = {"state": state, "at": ts}
+        except (ValueError, KeyError, TypeError, RecursionError):
+            partial = True
+    for group, stamp in blocked.items():
+        latest[group]["balance_at"] = stamp
+        if stamp < latest[group]["at"] and latest[group]["state"] == "ok":
+            latest[group]["state"] = "after_balance"
+    return latest, partial
+
+
+def _paper_brief(now):
+    # 独立降级：统计读取失败不能影响主快照，更不能触发一次模型请求。
+    brief = {"account": "paper"}
+    try:
+        brief["items"] = _recent_actions()
+    except Exception:
+        brief["items"] = None
+    try:
+        brief["trade"] = _last_auto_trade()
+    except Exception:
+        brief["trade_unavailable"] = True
+    try:
+        brief["channels"], brief["partial"] = _call_brief(now)
+    except Exception:
+        brief["channels"] = None
+    return brief
+
+
 def status(monitor=None, account="paper"):
     """自动流程每一环的状态 + 今日统计，给"AI 自动驾驶"卡片用。"""
     cfg = load_config()
@@ -166,7 +303,10 @@ def status(monitor=None, account="paper"):
     for a in ("paper", "live"):
         today_cnt["trades_" + a] = db.one("SELECT COUNT(*) n FROM trades WHERE account=? AND ts>=?", (a, t0))["n"]
     today_cnt["pending"] = db.one("SELECT COUNT(*) n FROM orders WHERE account='live' AND status='pending_confirm'")["n"]
-    return {"ai_accounts": cfg["ai"]["accounts"], "llm_enabled": llm_on, "llm_model": cfg["ai"].get("llm_model"),
+    result = {"ai_accounts": cfg["ai"]["accounts"], "llm_enabled": llm_on, "llm_model": cfg["ai"].get("llm_model"),
             "phase_note": phase_note, "trading_day": trading_day, "market_open": phase == "run",
             "session": mon.get("session"), "steps": steps, "today": today_cnt,
             "committee_required": cfg["committee"]["required_for_buy"]}
+    if account == "paper":
+        result["paper_brief"] = _paper_brief(now.timestamp())
+    return result

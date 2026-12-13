@@ -1,6 +1,7 @@
 <script setup>
 import {computed} from 'vue'
 import {closeProgress,pilotStatus} from '../performance.js'
+import PaperBrief from './PaperBrief.vue'
 import EquityChart from './EquityChart.vue'
 const props=defineProps({data:{type:Object,required:true},account:{type:String,required:true},stale:Boolean})
 const paper=computed(()=>props.account==='paper')
@@ -48,6 +49,7 @@ const issues=computed(()=>Object.values(sys.value.operations||{}).filter(x=>x?.o
         <div><small>可用资金</small>{{fmt(snap.cash)}}</div>
       </div>
     </section>
+    <PaperBrief v-if="paper" :auto="auto" :system="sys" :stale="stale"/>
     <section v-if="review" class="batch" aria-label="收盘审核进度">
       <div>
         <strong>{{review.title}}</strong>

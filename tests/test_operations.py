@@ -61,7 +61,8 @@ class TestOperations(Base):
         self.assertIn("格式", state["message"])
         self.assertEqual(len(SENT), 1)
         for unexpected in ("402", "行情源", "FIXTURE-PRIVATE-RESPONSE"):
-            self.assertNotIn(unexpected, str(SENT) + str(state))
+            # 时间戳的小数位也可能含 402；错误码已单独断言，只检查实际告警文案。
+            self.assertNotIn(unexpected, str(SENT) + state["message"])
 
     def test_malformed_decisions_report_format_fault_before_business_writes(self):
         from core.model_errors import ModelOutputError
