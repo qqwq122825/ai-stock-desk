@@ -67,6 +67,15 @@ def _balance_delay(now, probes):
     return max(RETRY_SECONDS, int((last - now).total_seconds() / remaining))
 
 
+def _schedule_check(st, now):
+    """只在还有复查次数时调用。已确认的 402 在短测成功前保留后段机会。"""
+    delay = RETRY_SECONDS
+    if st.get("balance_pending") is True:
+        delay = st["probe_interval"] = _balance_delay(now, st["probes"])
+    st["next_retry"] = now.timestamp() + delay
+    return market.datetime.fromtimestamp(st["next_retry"], market.CN_TZ).strftime("%H:%M:%S")
+
+
 def _errors(result):
     rows = [result] + list((result.get("accounts") or {}).values())
     return [str(x["error"]) for x in rows if x.get("error")] + [
@@ -279,10 +288,15 @@ def recovery_status(monitor, account):
         return show("idle", "本日尚无需要恢复的收盘检查点，历史手动审核不会自动入队。")
     if st["next_retry"] >= now.replace(hour=17, minute=0, second=0, microsecond=0).timestamp():
         return show("outside_window", "下次间隔已超过本日截止时间，不再安排新探测。")
-    if st.get("probe_code") == 402:
+    if st.get("probe_code") == 402 or st.get("balance_pending") is True:
         interval = st.get("probe_interval")
         if type(interval) is int and RETRY_SECONDS <= interval <= 7200:
             out["interval_sec"] = interval
+        if st.get("probe_code") != 402:
+            if st["next_retry"] <= now.timestamp():
+                return show("due", "本批此前曾报 402，已到复查时间，等待监控线程。")
+            out["next_check_at"] = st["next_retry"]
+            return show("waiting", "本批此前曾报 402，尚未确认模型恢复。按计划复查，短测成功后仅续审未完成项。")
         if st["next_retry"] <= now.timestamp():
             return show("due", "上次短测余额或额度不足（402），已到下次检查时间，等待监控线程。")
         out["next_check_at"] = st["next_retry"]
@@ -397,25 +411,32 @@ def _run(monitor, now):
         cutoff = current.replace(hour=17, minute=0, second=0, microsecond=0)
         return current.strftime("%Y%m%d") == day and next_ts < cutoff.timestamp()
 
+    def defer_check(reason):
+        current = market.now()
+        if st["probes"] < MAX_PROBES and _window(current):
+            when = _schedule_check(st, current)
+            if next_within_window(current, st["next_retry"]):
+                monitor.status["daily"] = st["message"] = f"{reason}，{when} 起复查，未调用模型。"
+                save()
+                return
+        stop_recovery(reason + "，已到恢复上限或截止时间，未调用模型。")
+
     summary_only = False
     if st["attempts"]:
         if not llm.enabled():
             monitor.status["daily"] = "收盘恢复暂停：内置模型已关闭或未配置"
             return
-        st.pop("probe_code", None)
+        # 兼容旧检查点。后续限流、网络或行情故障既不证明余额恢复，也不能当作新的 402。
+        if st.pop("probe_code", None) == 402:
+            st["balance_pending"] = True
         st.pop("probe_interval", None)
         try:
             summary_only = _restore_finished(st, cfg, now)
         except Exception as exc:
             # 无法区分已完成和待审时不能盲跑；复查故障也受原有次数和截止时间限制。
             log.warning("收盘结果核对失败: %s", type(exc).__name__)
-            st.update(status="retry_wait", probes=st["probes"] + 1,
-                      next_retry=market.now().timestamp() + RETRY_SECONDS)
-            if st["probes"] >= MAX_PROBES or not next_within_window(market.now(), st["next_retry"]):
-                stop_recovery("收盘结果核对失败，已达复查上限或截止时间，未调用模型。")
-                return
-            monitor.status["daily"] = st["message"] = "收盘结果核对失败，10 分钟后复查，未调用模型。"
-            save()
+            st.update(status="retry_wait", probes=st["probes"] + 1)
+            defer_check("收盘结果核对失败")
             return
         now, cfg = market.now(), load_config()
         if now.strftime("%Y%m%d") != day or not _window(now):
@@ -435,14 +456,7 @@ def _run(monitor, now):
             try:
                 committee.required_market_data(sym)
             except committee.MarketDataUnavailable:
-                current = market.now()
-                st["next_retry"] = current.timestamp() + RETRY_SECONDS
-                if (st["probes"] >= MAX_PROBES or not _window(current)
-                        or not next_within_window(current, st["next_retry"])):
-                    stop_recovery("行情或日 K 仍不可用，已到恢复上限或截止时间，未调用模型。")
-                    return
-                monitor.status["daily"] = st["message"] = "行情或日 K 仍不可用，10 分钟后复查，未调用模型。"
-                save()
+                defer_check("行情或日 K 仍不可用")
                 return
             current, cfg = market.now(), load_config()
             if current.strftime("%Y%m%d") != day or not _window(current):
@@ -459,19 +473,21 @@ def _run(monitor, now):
                        and results[0].get("code") == 402)
             reason = ""
             if balance:
-                st["probe_code"] = 402
+                st.update(probe_code=402, balance_pending=True)
                 reason = "余额或额度不足（402）；"
+            elif any("balance" in _batch_counts(part)[0]["causes"]
+                     for account, part in st["checkpoint"].get("accounts", {}).items()
+                     if account in cfg["ai"]["accounts"] and not part.get("complete")):
+                # 首次短测也可能限流；只采信本批未完成标的的结构化故障，不读取错误文字。
+                st["balance_pending"] = True
             if st["probes"] >= MAX_PROBES:
                 stop_recovery("失败：" + reason + "委员会模型探测已达上限，未完成项保留，不再自动调用。")
                 return
             current = market.now()
-            if balance:
-                st["probe_interval"] = _balance_delay(current, st["probes"])
-                st["next_retry"] = current.timestamp() + st["probe_interval"]
+            when = _schedule_check(st, current)
             if not _window(current) or not next_within_window(current, st["next_retry"]):
                 stop_recovery("失败：" + reason + "本日探测窗口已结束或下次探测将超时，未完成项保留。")
                 return
-            when = market.datetime.fromtimestamp(st["next_retry"], market.CN_TZ).strftime("%H:%M:%S")
             monitor.status["daily"] = st["message"] = (
                 "恢复探测未通过：" + reason + when + " 起再短测，成功才续审，17:00 截止")
             save()
@@ -484,6 +500,8 @@ def _run(monitor, now):
             return
         if (not cfg["screener"].get("auto_daily", True) or not _plan_authorized(st, cfg) or not llm.enabled()):
             return
+    # 已短测成功或所有结论都已入库；新一轮故障不沿用本次探测状态。
+    st.pop("balance_pending", None)
     st.update(status="running", attempts=st["attempts"] + 1,
               next_retry=now.timestamp() + RETRY_SECONDS, message="运行中：收盘流程（断点恢复）")
     save()

@@ -59,6 +59,18 @@ class RecoveryStatus(unittest.TestCase):
         self.assertIn("402",self.snap()["label"])
         self.assertIsNone(self.snap()["next_check_at"])
 
+    def test_mixed_failure_exposes_real_interval_not_a_fresh_402(self):
+        self.cp.update(balance_pending=True,probe_interval=1140,probes=2,next_retry=self.clock.timestamp()+1140)
+        self.save()
+        a=self.snap()
+        self.assertEqual((a["state"],a["interval_sec"],a["next_check_at"]),("waiting",1140,self.cp["next_retry"]))
+        self.assertIn("本批此前曾报 402",a["label"])
+        self.assertNotIn("probe_code",a)
+        self.assertNotIn("402",self.snap("live")["label"])
+        self.clock += datetime.timedelta(minutes=19)
+        self.assertEqual(self.snap()["state"],"due")
+        self.assertIsNone(self.snap()["next_check_at"])
+
     def test_dashboard_counts_only_unique_finalized_symbols_for_current_account(self):
         part = self.cp["checkpoint"]["accounts"]["paper"]
         part["picked"] += [{"symbol": s} for s in ("sh600002", "sh600003", "sh600003")]

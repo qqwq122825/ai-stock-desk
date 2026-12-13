@@ -131,6 +131,62 @@ class TestCloseRecoveryScheduler(unittest.TestCase):
                 self.assertEqual(self.state()["next_retry"], 0)
                 self.assertEqual(self.state().get("probe_code"), None if ok else 402)
 
+    def test_mixed_errors_after_402_reserve_last_probe_across_restarts(self):
+        self.run.side_effect = [self.failure, self.success]
+        stamps = []
+        def connect(*, committee_only):
+            self.assertTrue(committee_only)
+            stamps.append(self.now.strftime("%H:%M"))
+            code = 200 if stamps[-1] >= "16:35" else [402, 429, None, 503, 429, 503][len(stamps)-1]
+            return {"ok": code == 200, "results": [{"code": code, "message": "PRIVATE_TEST"}]}
+        self.probe.side_effect = connect
+        for n in range(121):
+            self.poll(int(n > 0), monitor=types.SimpleNamespace(status={}))
+            st = self.state()
+            if 1 < st["probes"] < 6:
+                self.assertNotIn("probe_code", st)
+                self.assertTrue(st["balance_pending"])
+                self.assertEqual(st["probe_interval"], 19*60)
+                self.assertEqual(self.run.call_count, 1)
+            self.assertNotIn("PRIVATE_TEST", json.dumps(st))
+        self.assertEqual(stamps, ["15:15", "15:34", "15:53", "16:12", "16:31", "16:50"])
+        self.assertEqual((st["status"], st["attempts"], st["probes"]), ("done", 2, 6))
+        self.assertNotIn("balance_pending", st)
+        self.assertNotIn("probe_interval", st)
+
+    def test_success_followed_by_other_error_returns_to_ten_minutes(self):
+        self.run.side_effect = [self.failure, self.failure, self.success]
+        self.probe.side_effect = [{"ok":False, "results":[{"code":402}]}, {"ok":True},
+                                  {"ok":False, "results":[{"code":429}]}, {"ok":True}]
+        for delay in (0, 10, 19, 10):
+            self.poll(delay)
+        self.assertNotIn("balance_pending", self.state())
+        self.assertNotIn("probe_interval", self.state())
+        self.assertEqual(self.state()["next_retry"], self.now.timestamp()+600)
+        self.poll(10)
+        self.assertEqual(self.state()["status"], "done")
+
+    def test_legacy_402_survives_market_and_ledger_failures_without_model_calls(self):
+        self.market_failure()
+        st = self.state()
+        st.update(probes=1, probe_code=402)
+        self.job._save(st)
+        with patch.object(self.job, "_restore_finished", side_effect=OSError("PRIVATE_TEST")):
+            self.poll(29)
+        st = self.state()
+        self.assertEqual(st["next_retry"], self.now.timestamp() + 19 * 60)
+        self.assertNotIn("probe_code", st)
+        self.assertNotIn("PRIVATE_TEST", json.dumps(st))
+        with patch.object(self.job.committee, "required_market_data",
+                          side_effect=self.job.committee.MarketDataUnavailable()):
+            for n in range(4):
+                self.poll(19)
+                st = self.state()
+                self.assertEqual(st["probes"], n+3)
+        self.assertEqual((st["status"], st["next_retry"]), ("exhausted", 0))
+        self.probe.assert_not_called()
+        self.run.assert_not_called()
+
     def test_non_402_does_not_use_balance_schedule_or_save_error_text(self):
         self.run.return_value = self.failure
         self.probe.return_value = {"ok": False, "results": [{"code": 429, "message": "FIXTURE 402"}]}
@@ -566,6 +622,30 @@ class TestDailyCheckpointRecovery(Base):
             self.assertEqual(self.mocks[2].call_count, 1)
             self.assertFalse(db.one("SELECT 1 FROM trades"))
             self.assertFalse(db.one("SELECT 1 FROM orders"))
+
+    def test_committee_balance_then_only_transient_errors_and_late_success(self):
+        self.setup_scheduler()
+        self.short.side_effect = [{"ok":False, "results":[{"code":c}]} for c in (429, None, 503, 429, None)] + [{"ok":True}]
+        with patch.object(daily.committee, "run_builtin", side_effect=[
+                daily.committee.BalanceUnavailable(), self.result(101, "rejected")]) as review:
+            self.tick()
+            for delay in (10, 19, 19, 19, 19):
+                st = self.tick(delay)
+                self.assertTrue(st["balance_pending"])
+                self.assertNotIn("probe_code", st)
+                self.assertEqual(st["probe_interval"], 19 * 60)
+                self.assertEqual(review.call_count, 1)
+            self.receipt("sz000001")
+            self.tick(18)
+            self.assertEqual(self.short.call_count, 5)
+            st = self.tick(1)
+            self.assertEqual(self.date.strftime("%H:%M"), "16:50")
+            self.assertEqual((st["status"], st["attempts"], st["probes"]), ("done", 2, 6))
+            self.assertNotIn("balance_pending", st)
+            self.assertEqual([c.args[0] for c in review.call_args_list], ["sz000001","sh600036"])
+            self.assertEqual(self.mocks[2].call_count, 1)
+            self.assertFalse(db.one("SELECT 1 FROM orders"))
+            self.assertFalse(db.one("SELECT 1 FROM trades"))
 
     def test_402_partial_saved_before_probe_then_only_remaining_symbol(self):
         self.setup_scheduler()
