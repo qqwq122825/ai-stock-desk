@@ -740,6 +740,24 @@ def _approval_fills(account, rows):
             row.update(outcome="closed", net_pnl=row["_pnl"] / 100, fees=row["_fees"] / 100)
 
 
+_DENIAL_SOURCES = ("authorization", "confidence", "review", "entry", "risk", "execution")
+
+
+def _denial_source(replies):
+    """同一决策只计一次；不从回执文字、会议关联或其他账户推断。"""
+    codes = set()
+    for reply in replies:
+        if reply.get("status") != "rejected":
+            continue
+        code = reply.get("denial_source")
+        codes.add(code if code in _DENIAL_SOURCES else "unknown")
+    if not codes:
+        return None
+    if "unknown" in codes:
+        return "unknown"
+    return next(iter(codes)) if len(codes) == 1 else "multiple"
+
+
 def _approval_trace(account, rows, now):
     """只看时间窗内的结构化动作。全局决策数不是该账户或该股票的评估次数。"""
     windows = list(rows.values())
@@ -792,7 +810,11 @@ def _approval_trace(account, rows, now):
             # 已执行请求用回执的实际盘别，不按今天的授权猜历史默认账户。
             if matched:
                 trace["requests"] += 1
-                trace["denied"] += int(any(a.get("status") == "rejected" for a in matched))
+                source = _denial_source(matched)
+                if source:
+                    trace["denied"] += 1
+                    counts = trace.setdefault("denial_sources", {})
+                    counts[source] = counts.get(source, 0) + 1
                 trace["reviewing"] += int(any(a.get("status") == "committee_running" for a in matched))
             scoped = unscoped = False
             for a in actions or []:

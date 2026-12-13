@@ -143,3 +143,16 @@ test('待审核只关联本批本账户自动会议；缺失、来源冲突和�
   assert.equal(pendingDetails(r,[{...a,symbol:'sz000002'}],'paper')[1].kind,'unknown')
   assert.equal(pendingDetails({...r,started_at:undefined},[a],'paper')[0].kind,'unknown')
 })
+
+test('被拒来源仅接受固定分类、正整数和与被拒条数相符的合计，兼容旧回执',async()=>{
+  const trace={decisions:3,holds:0,unscoped_holds:0,last_hold:null,requests:3,denied:3,reviewing:0,incomplete:0}
+  const row={id:7,symbol:'sz000001',finished_at:100,end_at:101,has_session:true,
+    buys:0,window:'expired',outcome:'unlinked',trace}
+  const {api}=fixture(()=>reply({account:'paper',hours:30,items:[row]}))
+  for(const parts of [undefined,{risk:1,entry:1,unknown:1},{multiple:3}]){
+    trace.denial_sources=parts;assert.equal((await api.outcomes('paper')).items[0].trace.denied,3)
+  }
+  for(const parts of [null,[],{risk:1},{risk:3,review:0},{entry:1.5,execution:1.5},{other:3},{constructor:3}]){
+    trace.denial_sources=parts;await assert.rejects(api.outcomes('paper'),/不完整/)
+  }
+})

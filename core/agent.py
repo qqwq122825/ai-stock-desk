@@ -593,10 +593,14 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
         conf = float(act.get("confidence", 1))
         for acct in act.get("accounts") or cfg["ai"]["accounts"]:
             r = {"account": acct, "symbol": act.get("symbol"), "action": side, "reason": act.get("reason", "")}
+            # 来源只取实际拒绝分支，不信任模型字段、理由或异常文案。
+            denial_source = None
             try:
                 if acct not in cfg["ai"]["accounts"]:
+                    denial_source = "authorization"
                     raise OrderError("账户 %s 未授权给 AI（设置 ai.accounts）" % acct)
                 if conf < cfg["risk"]["min_confidence"]:
+                    denial_source = "confidence"
                     raise OrderError("置信度 %.2f 低于阈值 %.2f" % (conf, cfg["risk"]["min_confidence"]))
                 q = market.get_quote(act["symbol"])
                 r["symbol"], r["name"] = q["symbol"], q["name"]
@@ -606,12 +610,14 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                     from . import committee, llm
                     run = committee.current_review(q["symbol"], acct)
                     if expected_review_id is not None and (not run or run["id"] != expected_review_id):
+                        denial_source = "review"
                         raise OrderError("投研委员会#%d不再是当前授权，忽略旧会议回调" % expected_review_id)
                     if run and (run["status"] != "approved" or not run["finished_at"]):
                         r["committee_run"] = run["id"]
                         reason = ("等回踩" if run.get("decision") == "wait" else
                                   {"rejected": "未通过", "error": "审核出错，等待重试",
                                    "running": "审核中", "external": "等待外部审核"}.get(run["status"], "未形成有效批准"))
+                        denial_source = "review"
                         raise OrderError("最新投研委员会#%d：%s；本次不买" % (run["id"], reason))
                     if not run:
                         if cfg["committee"]["auto_run_builtin"] and llm.enabled():
@@ -624,12 +630,14 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                                            % ("启动" if started["started"] else "在进行", started["run_id"]))
                             results["actions"].append(r)
                             continue
+                        denial_source = "review"
                         raise OrderError("新建仓/加仓需先通过投研委员会：python3 agent_cli.py committee start %s"
                                          % q["symbol"])
                     cap_pct = (run["final"] or {}).get("position_pct")
                     ent = (run["final"] or {}).get("entry_max")
                     px = q["ask1"] or q["price"]
                     if ent and px > float(ent) * 1.01:
+                        denial_source = "entry"
                         raise OrderError("现价 %.3f 高于委员会#%d 入场上限 %.3f，不追" % (px, run["id"], float(ent)))
                     r["committee_run"] = run["id"]
                 stop = None
@@ -643,14 +651,18 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                         ap = plans_mod.get_active(acct, q["symbol"])
                         stop = ap[0]["stop_loss"] if ap else None
                 ab = dict(act, action=side)
+                denial_source = "risk"
                 n = size_and_check(acct, ab, q, snap, cfg, watch_syms,
                                    regime_cap=regime_cap_for(acct) if side == "buy" else None, cap_pct=cap_pct, stop=stop)
+                denial_source = None
                 if ab.get("_sizing"):
                     r["sizing"] = ab["_sizing"]
                 if acct == "paper":
+                    denial_source = "execution"
                     t = broker.paper_execute(q["symbol"], side, n, quote=q, price_type=act.get("price_type", "market"),
                                              limit_price=act.get("limit_price"), source="ai", decision_id=did,
                                              note=act.get("reason", "")[:200])
+                    denial_source = None
                     r.update(status="filled", trade=t,
                              summary="模拟盘%s %s %d股 @%.3f%s" % ("买入" if side == "buy" else "卖出", q["name"],
                                                              t["shares"], t["price"],
@@ -663,14 +675,18 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                             r["plan_note"] = str(e)
                 else:
                     ref = q["ask1"] if side == "buy" else q["bid1"]
+                    denial_source = "execution"
                     o = broker.create_live_order(q["symbol"], q["name"], side, n, ref or q["price"],
                                                  reason=act.get("reason", ""), confidence=conf, source="ai",
                                                  decision_id=did, limit_price=act.get("limit_price"))
+                    denial_source = None
                     r.update(status="pending_confirm", order_id=o["id"],
                              summary="实盘待确认#%d %s %s %d股 参考价%.3f" % (o["id"], "买入" if side == "buy" else "卖出",
                                                                     q["name"], n, o["ref_price"]))
             except Exception as e:
                 r.update(status="rejected", error=str(e), summary=None)
+                if side == "buy":
+                    r["denial_source"] = denial_source if denial_source and isinstance(e, OrderError) else "unknown"
             results["actions"].append(r)
 
     # 推送

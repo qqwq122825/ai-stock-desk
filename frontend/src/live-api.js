@@ -1,5 +1,16 @@
 /** Adapter for the existing authenticated Python app. */
 import {readUsageSummary} from './usage.js'
+export const denialLabels = Object.freeze({
+  authorization:'账户未授权', confidence:'置信度不足', review:'审核门槛', entry:'超过入场价上限',
+  risk:'风控或定仓', execution:'订单执行', multiple:'多种原因', unknown:'来源未记录或不明'
+})
+function validDenials(t,count){
+  const sources=t.denial_sources
+  if(sources===undefined) return true // 兼容旧版，不反推分类
+  if(!sources || typeof sources!=='object' || Array.isArray(sources)) return false
+  return Object.entries(sources).every(([k,n])=>Object.hasOwn(denialLabels,k)&&count(n)&&n>0) &&
+    Object.values(sources).reduce((sum,n)=>sum+n,0)===t.denied
+}
 const active = new Set(['running', 'external'])
 export const isActive = r => active.has(r?.status)
 const validId = id => Number.isSafeInteger(id) && id > 0
@@ -165,7 +176,7 @@ export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return
       const validTrace=t=>t==null || (
         [t.decisions,t.requests,t.holds,t.unscoped_holds,t.denied,t.reviewing,t.incomplete].every(count) &&
         t.holds+t.unscoped_holds<=t.decisions && t.requests<=t.decisions && t.incomplete<=t.decisions &&
-        t.denied<=t.requests && t.reviewing<=t.requests &&
+        t.denied<=t.requests && t.reviewing<=t.requests && validDenials(t,count) &&
         (t.holds+t.unscoped_holds ? validId(t.last_hold) : t.last_hold===null))
       if (result.account!==a || !Number.isFinite(result.hours) || result.hours<=0 ||
           !Array.isArray(result.items) || result.items.length>20 ||

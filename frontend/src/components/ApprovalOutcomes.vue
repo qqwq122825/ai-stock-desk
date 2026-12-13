@@ -1,6 +1,6 @@
 <script setup>
 import {computed,ref,watch,onBeforeUnmount} from 'vue'
-import {liveApi} from '../live-api.js'
+import {liveApi,denialLabels} from '../live-api.js'
 import {createReadResource} from '../resource.js'
 const props=defineProps({account:{type:String,required:true},snapshot:Object})
 const {value,loading,error,load,cancel}=createReadResource()
@@ -25,7 +25,12 @@ function detail(r){
   }
   if(t.requests){
     lines.push('同股买入请求 '+t.requests+' 条')
-    if(t.denied) lines.push('被拒 '+t.denied+' 条')
+    if(t.denied){
+      const sources=t.denial_sources || {unknown:t.denied}
+      const reasons=Object.entries(denialLabels).filter(([k])=>sources[k])
+        .map(([k,label])=>label+' '+sources[k]).join('、')
+      lines.push('被拒 '+t.denied+' 条（'+reasons+'）')
+    }
     if(t.reviewing) lines.push('转交审核 '+t.reviewing+' 条')
   }else if(!t.incomplete && !r.buys && !r.rejections && r.outcome==='unlinked'){
     lines.push('未见本账户对该股发起买入')
@@ -62,7 +67,7 @@ onBeforeUnmount(cancel)
         </li>
       </ul>
       <button v-if="items.length>3" :aria-expanded="expanded" @click="expanded=!expanded">{{expanded?'收起':'展开全部 '+items.length+' 场'}}</button>
-      <p>总决策数不代表逐只评估。观望按同股动作、买入按本账户同股回执统计，各项按决策去重。</p>
+      <p>总决策数不代表逐只评估。观望按同股动作、买入按本账户同股回执统计，各项按决策去重。<template v-if="items.some(r=>r.trace?.denied)">被拒来源取自系统回执，不代表委员会否决；同条决策有缺失来源时归为不明。</template></p>
       <p>按当前 {{value.hours}} 小时规则回看（北京时间），新会议可提前终止旧记录。常规时段按工作日估算，未扣节假日，不代表交易许可。</p>
       <p>{{paper?'只统计能明确关联到单次批准且已全部卖出的模拟持仓，扣除买卖费用。未成交、混合持仓不按零盈亏计算。':'仅核对本账户的订单与成交回填，不推算实盘收益。'}}</p>
     </template>

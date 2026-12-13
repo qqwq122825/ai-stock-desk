@@ -3,7 +3,7 @@ import datetime as dt
 import json
 from unittest.mock import patch
 
-from test_core import Base, db, market
+from test_core import Base, db, market, agent, PRICES, fake_quote, config
 import app
 from core import committee, llm
 
@@ -71,6 +71,65 @@ class ApprovalOutcomes(Base):
         self.assertEqual((r["trace"]["requests"], r["trace"]["denied"], r["trace"]["reviewing"]), (2, 1, 1))
         self.assertEqual((r["rejections"], r["buys"], r["outcome"]), (0, 0, "unlinked"))
         self.assertNotIn("PRIVATE_TEST", str(r))
+
+    def test_rejection_origin_recorded_by_gate_not_model(self):
+        self.add()
+        config.save_config({"committee": {"required_for_buy": True, "auto_run_builtin": False}})
+        request = dict(symbol=self.sym, action="buy", accounts=["paper"], reason="PRIVATE_TEST", confidence=.95)
+        with patch("time.time", return_value=when(1, 11).timestamp()), \
+                patch.object(agent.broker, "paper_execute", side_effect=AssertionError) as submit:
+            for limit, conf, pct, code in [(9, .95, 1, "entry"), (20, .95, 8, "risk"), (20, .01, 1, "confidence")]:
+                db.run("UPDATE committee_runs SET final=? WHERE id=1", (json.dumps({"entry_max": limit}),))
+                PRICES[self.sym] = fake_quote(self.sym, price=10, pct=pct)
+                result = agent.apply_decision({"actions": [dict(request, confidence=conf)]})["actions"][0]
+                self.assertEqual((result["status"], result["denial_source"]), ("rejected", code))
+            stale = agent.apply_decision({"actions": [request]}, expected_review_id=99)["actions"][0]
+            self.assertEqual(stale["denial_source"], "review")
+            submit.assert_not_called()
+        row = self.items()[0]
+        self.assertEqual(row["trace"]["denial_sources"], dict(entry=1, risk=1, confidence=1, review=1))
+        self.assertEqual((row["trace"]["denied"], row["buys"], row["rejections"]), (4, 0, 1))
+        self.assertNotIn("PRIVATE_TEST", str(row))
+
+    def test_account_source_is_reset_and_not_taken_from_input(self):
+        request = dict(symbol=self.sym, action="buy", accounts=["live", "paper"], confidence=.01,
+                       denial_source="execution", reason="风控")
+        with patch.object(agent.broker, "create_live_order") as create, patch.object(agent.broker, "paper_execute") as fill:
+            replies = agent.apply_decision({"actions": [request]})["actions"]
+            self.assertEqual([(r["account"], r["denial_source"]) for r in replies],
+                             [("live", "authorization"), ("paper", "confidence")])
+            create.assert_not_called()
+            fill.assert_not_called()
+
+    def test_business_rejection_vs_unexpected_exception_or_sale(self):
+        req = dict(symbol=self.sym, action="buy", accounts=["paper"], confidence=.95)
+        for err, expected in [(agent.OrderError("PRIVATE_TEST"), "execution"), (RuntimeError("风控"), "unknown")]:
+            with patch.object(agent.broker, "paper_execute", side_effect=err) as execute:
+                reply = agent.apply_decision({"actions": [req]})["actions"][0]
+                execute.assert_called_once()
+                self.assertEqual(reply["denial_source"], expected)
+        with patch.object(agent, "size_and_check", side_effect=ValueError("风控")):
+            self.assertEqual(agent.apply_decision({"actions": [req]})["actions"][0]["denial_source"], "unknown")
+        sale = agent.apply_decision({"actions": [dict(req, action="sell")]})["actions"][0]
+        self.assertNotIn("denial_source", sale)
+        self.assertEqual(db.one("SELECT COUNT(*) AS n FROM trades")["n"], 0)
+
+    def test_denial_grouping_safe_across_multiple_receipts_and_old_data(self):
+        self.add()
+        req = dict(symbol=self.sym, action="buy", accounts=["paper"], denial_source="risk")
+        a = dict(symbol=self.sym, account="paper", action="buy", status="rejected", error="风控 PRIVATE_TEST")
+        gate = dict(a, denial_source="review")
+        risk = dict(a, denial_source="risk")
+        self.log_actions(1, [req], [a, dict(gate, account="live")])
+        self.log_actions(2, [req], [risk, risk, dict(gate, action="sell"), dict(gate, symbol="sh600000")])
+        self.log_actions(3, [req], [risk, gate])
+        self.log_actions(4, [req], [gate, dict(a, denial_source=["risk"])])
+        self.log_actions(5, [req], [dict(a, denial_source="PRIVATE_TEST")])
+        self.log_actions(6, [req], [dict(gate, status="committee_running")])
+        row = self.items()[0]
+        self.assertEqual(row["trace"]["denial_sources"], dict(risk=1, multiple=1, unknown=3))
+        self.assertEqual((row["trace"]["denied"], row["trace"]["reviewing"], row["rejections"]), (5, 1, 0))
+        self.assertNotIn("PRIVATE_TEST", str(row))
 
     def test_trace_replaced_end_exclusive_and_no_future(self):
         self.add()

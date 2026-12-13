@@ -59,7 +59,9 @@ const srv=http.createServer((req,res)=>{
       {id:21,symbol:'sh600001',name:'未成交样本',finished_at:1796975100,end_at:1797083100,window:'expired',has_session:false,buys:0,outcome:'unlinked'},
       {id:17,symbol:'FIX-C',name:'观望样本',finished_at:1795400000,end_at:1795508000,window:'expired',has_session:true,buys:0,outcome:'unlinked',
         trace:{decisions:23,holds:0,unscoped_holds:1,last_hold:384,requests:0,denied:0,reviewing:0,incomplete:0}},
-      {id:12,symbol:'FIX-B',name:'平仓样本',finished_at:1795400000,end_at:1795508000,window:'expired',has_session:true,buys:1,outcome:'closed',net_pnl:89,fees:11}]}
+      {id:12,symbol:'FIX-B',name:'平仓样本',finished_at:1795400000,end_at:1795508000,window:'expired',has_session:true,buys:1,outcome:'closed',net_pnl:89,fees:11,
+        trace:{decisions:5,holds:0,unscoped_holds:0,last_hold:null,requests:5,denied:4,reviewing:0,incomplete:0,
+          denial_sources:{review:1,entry:1,risk:1,unknown:1}}}]}
   else if(url.pathname==='/api/committee'){
     data=[...reviewRows,...[8,10,11].flatMap(d=>Array.from({length:d===11?1:3},(_,i)=>({
       account:'paper',intent:'open',mode:'builtin',trigger:'每日收盘自动',status:'error',id:d*10+i,
@@ -159,6 +161,7 @@ try{
     await until("document.querySelector('.follow')?.innerText.includes('+89.00 元')")
     const trace=await js("document.querySelector('.follow .trace')?.innerText")
     assert.match(trace,/全系统 23 条决策.*观望 1 次.*#384.*1 次未指定账户.*未见本账户对该股发起买入/)
+    assert.match(await js("document.querySelector('.follow').innerText"),/被拒 4 条（审核门槛 1、超过入场价上限 1、风控或定仓 1、来源未记录或不明 1）/)
     await bounds();await snap('outcomes-mobile')
     await until("document.querySelector('.batches')?.innerText.includes('20.0%')")
     assert.match(await js("document.querySelector('.batches').innerText"),/25 项未完成/)
