@@ -193,6 +193,7 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
             save()  # 固定候选后才发模型请求；重试不会补位扩展到新的候选
     summary["skipped"] = skipped
     summary["failure_kinds"] = {}
+    summary["deferred_symbols"] = []
 
     def review(c):
         if cp is not None:
@@ -254,7 +255,10 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
                 if cp is not None:
                     save()
             if cp is not None and summary["errors"]:
-                summary["errors"] += ["%s: 前批故障，尚未审核" % c["symbol"] for c in picked[offset + par:]]
+                # 重试时后面的小组可能含已保存的结果；不能把这些结论记作未启动。
+                deferred = [x["symbol"] for x in picked[offset + par:] if x["symbol"] not in cp["results"]]
+                summary["deferred_symbols"] = deferred
+                summary["errors"] += ["%s: 前批故障，尚未审核" % sym for sym in deferred]
                 break
     for k in ("reviewed", "approved", "rejected"):
         summary[k].sort(key=lambda x: x.get("rank", 99))

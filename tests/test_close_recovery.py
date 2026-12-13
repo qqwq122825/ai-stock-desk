@@ -793,6 +793,18 @@ class TestDailyCheckpointRecovery(Base):
         self.assertEqual([call.args[0] for call in run.call_args_list], ["sz000001"])
         self.assertEqual(len(result["errors"]), 2)
         self.assertIn("尚未审核", result["errors"][1])
+        self.assertEqual(result["deferred_symbols"], ["sh600036"])
+
+    def test_deferred_excludes_later_saved_receipts_on_retry(self):
+        with patch.object(daily.committee,"run_builtin",return_value={"status":"error"}) as review:
+            self.run_close()
+            part = self.checkpoint["accounts"]["paper"]
+            part["results"]["sh600036"] = self.result(31,"rejected")
+            second = self.run_close()
+        self.assertEqual(review.call_count,2)
+        self.assertEqual(second["deferred_symbols"],[])
+        self.assertEqual(len(second["errors"]),1)
+        self.assertEqual(part["results"]["sh600036"]["run_id"],31)
 
     def test_save_failure_after_first_result_does_not_start_later_batch(self):
         def fail_after_result():

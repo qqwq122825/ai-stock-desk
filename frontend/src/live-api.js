@@ -38,6 +38,33 @@ export function linkBatchApprovals(history,outcomes) {
   return links
 }
 
+// 把旧批次与页面已有的自动收盘会议交叉核对。不解析模型错误文本，不从缺记录反推未启动。
+export function pendingDetails(row,reviews,account) {
+  const start=row.started_at
+  const midnight=Date.parse(row.day.slice(0,4)+'-'+row.day.slice(4,6)+'-'+row.day.slice(6)+'T00:00:00+08:00')/1000
+  const end=midnight+17*3600
+  const timed=Number.isFinite(start)&&start>=midnight+15*3600+300&&start<end
+  const meetings=timed ? reviews.filter(r=>validId(r?.id) && accountOf(r)===account &&
+    r.intent==='open' && r.mode==='builtin' && r.trigger==='每日收盘自动' &&
+    Number.isFinite(r.ts) && r.ts>=start && r.ts<end) : []
+  return row.pending_symbols.map(symbol=>{
+    const events=meetings.filter(r=>r.symbol===symbol)
+    const last=events.reduce((a,b)=>(!a || b.id>a.id) ? b : a,null)
+    const reason=row.pending_kinds?.[symbol]
+    const result={symbol,kind:'unknown'}
+    if(last && last.status!=='error') return result
+    if(reason==='deferred') {
+      if(!last) result.kind='deferred'
+      return result
+    }
+    if(last) result.run_id=last.id
+    if(reason==='market' || reason==='balance') result.kind=reason
+    else if(last) result.kind='failed'
+    else if(reason==='other') result.kind='other'
+    return result
+  })
+}
+
 export function reviewState(r) {
   if (!r) return ''
   if (r.status === 'error' || isActive(r)) return r.status
@@ -121,6 +148,9 @@ export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return
           !Array.isArray(r.system_402) || r.system_402.some(v=>!['probe','committee'].includes(v)) ||
           typeof r.stopped!=='boolean' || [r.no_position,r.probe_402].some(v=>v!==undefined && typeof v!=='boolean') ||
           !Array.isArray(r.pending_symbols) || new Set(r.pending_symbols).size!==r.pending ||
+          (r.pending_kinds!==undefined && (!r.pending_kinds || typeof r.pending_kinds!=='object' ||
+            Array.isArray(r.pending_kinds) || Object.entries(r.pending_kinds).some(([s,k])=>
+              !r.pending_symbols.includes(s) || !['market','balance','other','deferred'].includes(k)))) ||
           r.pending_symbols.length!==r.pending || r.pending_symbols.some(v=>typeof v!=='string'||!/^(sh|sz|bj)\d{6}$/.test(v))) ||
          new Set(x.items.map(r=>r.screen_id)).size!==x.items.length ||
          x.items.some((r,i)=>i>0&&r.day>=x.items[i-1].day) ||

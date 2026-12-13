@@ -161,6 +161,37 @@ def _batch_counts(part):
     return counts, pending
 
 
+def _pending_kinds(part, pending, st):
+    """仅返回已确认的检查点分类；旧数据只认程序写入的完整固定标记。"""
+    summary = part.get("summary") or {}
+    if (st["status"] not in ("retry_wait", "exhausted") or not st["attempts"]
+            or summary.get("screen_id") != part["screen"]["screen_id"]):
+        return {}
+    failures = summary.get("failure_kinds", {})
+    out = {s: failures[s] for s in pending if failures.get(s) in ("market", "balance", "other")}
+    # 后续尝试的跳过标记不是「从未启动」的证明。
+    if st["attempts"] != 1:
+        return out
+    if "deferred_symbols" in summary:
+        deferred = summary["deferred_symbols"]
+        if not isinstance(deferred, list) or not all(isinstance(s, str) for s in deferred):
+            return out
+        marks = set(deferred)
+    else:
+        errors = summary.get("errors")
+        if not isinstance(errors, list):
+            return out
+        marks = {s for s in pending if s + ": 前批故障，尚未审核" in errors}
+    # 只有在前面一组失败后，剩余整段才可能未提交。
+    if marks and len(marks) < len(pending) and marks == set(pending[-len(marks):]):
+        for sym in marks:
+            if sym not in failures:
+                out[sym] = "deferred"
+            else:
+                out.pop(sym, None)
+    return out
+
+
 def batch_history(account):
     """最近五个有原始选股清单的收盘批次。只读本地检查点，不调用行情、交易或模型。"""
     from datetime import timedelta
@@ -206,6 +237,7 @@ def batch_history(account):
             counts["pending"] = len(pending)
             row = dict(counts, day=day, screen_id=sid, pending_symbols=pending,
                        stopped=st["status"] == "exhausted", probe_402=st.get("probe_code") == 402)
+            row["pending_kinds"] = _pending_kinds(part, pending, st)
             started = part.get("started_at")
             # 仅原批次当天有效的起始时间可用于关联；缺失时仍保留批次统计。
             if (type(started) in (int, float) and now.timestamp() - 30 * 86400 <= started <= now.timestamp()

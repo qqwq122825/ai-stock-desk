@@ -79,6 +79,35 @@ class BatchHistory(unittest.TestCase):
         job._save(st)
         self.assertNotIn("approval_refs", self.get()["items"][0])
 
+    def test_legacy_pending_only_accepts_exact_markers_no_error_text_or_guessing(self):
+        self.write("20261211",27)
+        st = job.read_state("20261211")
+        part = st["checkpoint"]["accounts"]["paper"]
+        part["results"] = {}
+        st["attempts"] = 1
+        summary = part["summary"] = dict(screen_id=27, errors=[
+            "sh600000: PRIVATE HTTP 402", "sh600001: 前批故障，尚未审核（不确定）",
+            "sh600002: 前批故障，尚未审核", "sh600003: 前批故障，尚未审核"])
+        def reasons():
+            job._save(st)
+            data = self.get()
+            self.assertNotIn("PRIVATE",str(data))
+            self.assertEqual(data["totals"]["pending"],4)
+            return data["items"][0]["pending_kinds"]
+        self.assertEqual(reasons(),{"sh600002":"deferred","sh600003":"deferred"})
+        summary["deferred_symbols"] = []
+        self.assertEqual(reasons(),{})
+        summary["failure_kinds"] = {"sh600000":"market","sh600001":"balance","sh600002":"PRIVATE"}
+        summary["deferred_symbols"] = ["sh600003"]
+        self.assertEqual(reasons(),{"sh600000":"market","sh600001":"balance","sh600003":"deferred"})
+        st["attempts"] = 2
+        self.assertEqual(reasons(),{"sh600000":"market","sh600001":"balance"})
+        st["status"] = "running"
+        self.assertEqual(reasons(),{})
+        st.update(status="exhausted",attempts=1)
+        summary["screen_id"] = 28
+        self.assertEqual(reasons(),{})
+
     def test_unreadable_duplicate_and_invalid_not_counted_as_zero_or_rejection(self):
         self.write("20261211", 27)
         self.write("20261210", 27)

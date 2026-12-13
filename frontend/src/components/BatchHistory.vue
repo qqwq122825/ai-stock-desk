@@ -1,6 +1,6 @@
 <script setup>
 import {computed,ref,watch,onBeforeUnmount} from 'vue'
-import {liveApi,linkBatchApprovals} from '../live-api.js'
+import {liveApi,linkBatchApprovals,pendingDetails} from '../live-api.js'
 import {createReadResource} from '../resource.js'
 
 const props=defineProps({account:{type:String,required:true},snapshot:Object,outcomes:Object})
@@ -8,6 +8,16 @@ const {value,loading,error,load,cancel}=createReadResource()
 const expanded=ref(false)
 const totals=computed(()=>value.value?.totals)
 const rows=computed(()=>value.value?.items || [])
+const reasons={deferred:'前组出错未启动',failed:'会议失败',market:'行情缺失',balance:'本组因 402 暂停',other:'其他异常',unknown:'原因待核实'}
+function groups(entries){
+  return Object.entries(reasons).map(([kind,label])=>({kind,label,entries:entries.filter(x=>x.kind===kind)}))
+    .filter(g=>g.entries.length)
+}
+const breakdown=computed(()=>{
+  const reviews=error.value || loading.value ? [] : props.snapshot?.reviews || []
+  const entries=rows.value.map(r=>[r.screen_id,pendingDetails(r,reviews,props.account)])
+  return {total:groups(entries.flatMap(([,v])=>v)),byId:new Map(entries.map(([k,v])=>[k,groups(v)]))}
+})
 const signalDays=computed(()=>rows.value.filter(r=>r.system_402.length||r.probe_402||r.causes.includes('balance')).length)
 const links=computed(()=>linkBatchApprovals(error.value || loading.value ? null : value.value,props.outcomes))
 const receipts=computed(()=>[...links.value.values()].flat())
@@ -62,7 +72,10 @@ onBeforeUnmount(cancel)
         <div class="score"><span>已完成中的通过率</span><strong>{{percent(totals.approved,totals.completed)}}</strong></div>
       </div>
       <div class="line">
-        <span v-if="totals.pending"><b class="warn">{{totals.pending}} 项未完成</b>，不算作未通过。</span>
+        <div v-if="totals.pending" class="split">
+          <b class="warn">{{totals.pending}} 项未完成</b>
+          <span v-for="g in breakdown.total" :key="g.kind">{{g.label}} {{g.entries.length}} 项</span>
+        </div>
         <span v-else>{{totals.planned?'本期计划均已出结论。':'本期没有送审候选。'}}</span>
         <button class="toggle" :aria-expanded="expanded" @click="expanded=!expanded">{{expanded?'收起明细':'按日查看'}} {{expanded?'−':'＋'}}</button>
       </div>
@@ -86,10 +99,14 @@ onBeforeUnmount(cancel)
           </div>
           <details v-if="r.pending">
             <summary>未完成 {{r.pending}} 项 · 查看代码</summary>
-            <div class="symbols">{{r.pending_symbols.join('　')}}</div>
+            <div class="symbols" v-for="g in breakdown.byId.get(r.screen_id)" :key="g.kind">
+              <b>{{g.label}} {{g.entries.length}} 项</b>
+              <span v-for="item in g.entries" :key="item.symbol">{{item.symbol}}<small v-if="item.run_id"> #{{item.run_id}}</small></span>
+            </div>
           </details>
         </li>
       </ul>
+      <p v-if="expanded && totals.pending">未完成不等于未通过。“未启动”指首轮因前一组出错而跳过，失败会议只核对本账户最近 50 条记录中的自动收盘会议。</p>
       <p v-if="signalDays">
         {{signalDays}} 个收盘时段出现 402（模型余额或额度不足）。同期系统记录涵盖全站 15:05–17:00 的调用，不能据此判定个股失败原因。
       </p>
@@ -122,9 +139,15 @@ onBeforeUnmount(cancel)
 .linked,.receipt{display:flex;align-items:center;flex-wrap:wrap;gap:4px 15px;background:var(--desk-field);padding:8px 10px;border-radius:6px;font-size:12px;line-height:1.55;overflow-wrap:anywhere;color:var(--desk-muted)}
 .linked b,.receipt b{color:var(--desk-text)}
 .receipt{grid-column:2/-1}
-.symbols{overflow-wrap:anywhere;line-height:1.85;margin-top:4px}
+.split,.symbols{display:flex;gap:4px 14px;flex-wrap:wrap;align-items:baseline;line-height:1.55}
+.split span{font-size:12px;color:var(--desk-muted)}
+.symbols{margin-top:6px;padding:6px 10px;border-left:2px solid var(--desk-edge);background:var(--desk-field);border-radius:4px}
+.symbols b{color:var(--desk-muted)}
+.symbols span{font-variant-numeric:tabular-nums;white-space:nowrap}
 @media(max-width:790px){
   .summary{grid-template-columns:1fr auto;gap:13px}
+  .toggle{margin-left:auto}
+  .split{gap:4px 10px}
   .dist{grid-row:2;grid-column:1/-1}
   .rail{margin-bottom:7px}
   .score:last-child{text-align:right}

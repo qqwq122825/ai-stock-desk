@@ -48,8 +48,10 @@ const srv=http.createServer((req,res)=>{
     const items=[11,10,9,8,7].map(d=>{
       const sent=[11,10,8].includes(d),done=d===11,pending=done?5:sent?10:0
       return {day:'202612'+String(d).padStart(2,'0'),screen_id:16+d,planned:sent?10:0,completed:done?5:0,approved:done?1:0,wait:done?2:0,rejected:done?2:0,pending,
-        started_at:done?1796972830:undefined,approval_refs:done?[{symbol:'sh600001',run_id:21}]:[],
-        system_402:sent?['probe']:[],causes:done?['market']:[],stopped:sent,no_position:!sent,pending_symbols:Array.from({length:pending},(_,i)=>'sz00000'+i)}
+        started_at:sent?1796972830-(11-d)*86400:undefined,
+        pending_kinds:Object.fromEntries(Array.from({length:done?4:sent?7:0},(_,i)=>['sz00000'+(i+(done?1:3)),'deferred'])),
+        approval_refs:done?[{symbol:'sh600001',run_id:21}]:[],
+        system_402:sent?['probe']:[],causes:[],stopped:sent,no_position:!sent,pending_symbols:Array.from({length:pending},(_,i)=>'sz00000'+i)}
     })
     data={account:a,totals,items,usage:'read',skipped:0}
   }
@@ -58,7 +60,11 @@ const srv=http.createServer((req,res)=>{
       {id:17,symbol:'FIX-C',name:'观望样本',finished_at:1795400000,end_at:1795508000,window:'expired',has_session:true,buys:0,outcome:'unlinked',
         trace:{decisions:23,holds:0,unscoped_holds:1,last_hold:384,requests:0,denied:0,reviewing:0,incomplete:0}},
       {id:12,symbol:'FIX-B',name:'平仓样本',finished_at:1795400000,end_at:1795508000,window:'expired',has_session:true,buys:1,outcome:'closed',net_pnl:89,fees:11}]}
-  else if(url.pathname==='/api/committee')data=reviewRows
+  else if(url.pathname==='/api/committee'){
+    data=[...reviewRows,...[8,10,11].flatMap(d=>Array.from({length:d===11?1:3},(_,i)=>({
+      account:'paper',intent:'open',mode:'builtin',trigger:'每日收盘自动',status:'error',id:d*10+i,
+      ts:1796972830-(11-d)*86400+10,symbol:'sz00000'+i})))]
+  }
   else if(url.pathname==='/api/recovery/status')data={account:a,state:'outside_window',day:'20261201',label:'当日自动恢复窗口已结束',next_check_at:null,interval_sec:600,pending_symbols:[],monitor_running:true}
   else {res.writeHead(404);res.end();return}
   res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data))
@@ -165,6 +171,10 @@ try{
     assert.equal(requests.filter(([,u])=>u.startsWith('/api/committee/outcomes?')).length,1)
     await js("document.querySelector('.batches summary').click()")
     await until("document.querySelector('.batches').innerText.includes('sz000004')")
+    const split=await js("document.querySelector('.batches .split').innerText")
+    assert.match(split,/前组出错未启动 18 项/)
+    assert.match(split,/会议失败 7 项/)
+    assert.match(await js("document.querySelector('.batches details[open]').innerText"),/sz000000 #110/)
     await bounds();await snap('batch-mobile')
     await layout(1440,900);await bounds();await snap('batch-desktop')
     await js("document.querySelector('.batches .toggle').click()")

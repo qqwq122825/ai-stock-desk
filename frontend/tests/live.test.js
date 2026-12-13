@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {linkBatchApprovals,createLiveApi,createRetryGate,explainFailure,reviewState,canRetry,mergedReviews,newestBySymbol} from '../src/live-api.js'
+import {pendingDetails,linkBatchApprovals,createLiveApi,createRetryGate,explainFailure,reviewState,canRetry,mergedReviews,newestBySymbol} from '../src/live-api.js'
 const reply=(val,status=200)=>({ok:status>=200 && status<300,status,json:async()=>val})
 const fixture=(respond,token='')=>{
   const calls=[]
@@ -105,7 +105,7 @@ test('收盘历史仅 GET，跨盘、重复批次、分项不符、未完成代�
   const {api,calls}=fixture(()=>reply(data))
   assert.equal((await api.closeHistory('paper')).totals.wait,1)
   await assert.rejects(api.closeHistory('live'),/统计不完整/)
-  for(const items of [[r,r],[{...r,completed:2}],[{...r,pending_symbols:['sz000001','sz000001']}],[{...r,approved:1,wait:0}]]){
+  for(const items of [[{...r,pending_kinds:{sz000001:'PRIVATE'}}],[{...r,pending_kinds:{sz000002:'market'}}],[r,r],[{...r,completed:2}],[{...r,pending_symbols:['sz000001','sz000001']}],[{...r,approved:1,wait:0}]]){
     data.items=items;await assert.rejects(api.closeHistory('paper'),/统计不完整/)
   }
   assert(calls.every(c=>c.method==='GET'&&c.path.startsWith('/api/recovery/history?account=')))
@@ -124,4 +124,22 @@ test('按账户、原批时间、代码和会议号关联，漏项及冲突不�
       {pending_symbols:[ref.symbol]},{approval_refs:[ref,ref],approved:2}])
     assert.equal(linkBatchApprovals({...h,items:[{...r,...patch}]},o).size,0)
   assert.equal(linkBatchApprovals({...h,items:[r,{...r,screen_id:28}]},o).size,0)
+})
+
+test('待审核只关联本批本账户自动会议；缺失、来源冲突和后来出现新结论不凭空归因',()=>{
+  const r={day:'20261211',started_at:1796972830,pending_symbols:['sz000001','sz000002','sz000003','sz000004'],
+    pending_kinds:{sz000002:'deferred',sz000003:'market',sz000004:'balance'}}
+  const a={id:123,ts:r.started_at+20,account:'paper',intent:'open',mode:'builtin',trigger:'每日收盘自动',
+    symbol:'sz000001',status:'error',error:'PRIVATE 402'}
+  const entries=pendingDetails(r,[a],'paper')
+  assert.deepEqual(entries.map(x=>x.kind),['failed','deferred','market','balance'])
+  assert.equal(entries[0].run_id,123)
+  assert(!JSON.stringify(entries).includes('PRIVATE'))
+  for(const patch of [{ts:r.started_at-1},{ts:r.started_at+7200},{trigger:'manual'},{account:'live'},{intent:'add'},
+    {mode:'external'},{status:'running'},{id:null}]){
+    assert.equal(pendingDetails(r,[{...a,...patch}],'paper')[0].kind,'unknown')
+  }
+  assert.equal(pendingDetails(r,[a,{...a,id:124,status:'approved'}],'paper')[0].kind,'unknown')
+  assert.equal(pendingDetails(r,[{...a,symbol:'sz000002'}],'paper')[1].kind,'unknown')
+  assert.equal(pendingDetails({...r,started_at:undefined},[a],'paper')[0].kind,'unknown')
 })
