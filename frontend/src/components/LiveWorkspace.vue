@@ -5,6 +5,7 @@ import {createReadResource} from '../resource.js'
 import ReviewStatus from './ReviewStatus.vue'
 import {isSymbol} from '../market.js'
 import LiveDetails from './LiveDetails.vue'
+import PaperFills from './PaperFills.vue'
 import CockpitHero from './CockpitHero.vue'
 import BatchHistory from './BatchHistory.vue'
 import ApprovalOutcomes from './ApprovalOutcomes.vue'
@@ -82,12 +83,13 @@ async function retry(run) {
   }finally{if(alive) feesPending.value.delete(run.id)}
 }
 onMounted(()=>{
+  const refreshSnapshot=props.page==='home' || (props.page==='holdings' && props.account==='paper')
   refresh()
   stopRead=startReadRecovery({refresh,eligible:()=>!loading.value && !feesPending.value.size && (!!error.value || reviewPage.value)})
   timer=setInterval(()=>{
-    if(!document.hidden && props.page==='home' && !error.value && !loading.value) refresh()
+    if(!document.hidden && refreshSnapshot && !error.value && !loading.value) refresh()
     if(!document.hidden && reviewPage.value && !error.value && !feesPending.value.size && [...latest.value.values()].some(isActive)) refreshReviews()
-  },props.page==='home'?30000:5000)
+  },refreshSnapshot?30000:5000)
 })
 onBeforeUnmount(()=>{alive=false;stopRead?.();clearInterval(timer);cancel();postAbort.abort()})
 </script>
@@ -99,7 +101,7 @@ onBeforeUnmount(()=>{alive=false;stopRead?.();clearInterval(timer);cancel();post
     </template>
   </ApprovalOutcomes>
   <section class="panel" aria-labelledby="workspace-title">
-    <div class="panel-head"><div><h2 id="workspace-title">{{title[page]}}</h2><small v-if="page==='screen'">选股时间：{{value?.latest?.ts || (value?'暂无记录':'—')}} · 查看记录不触发选股</small><small v-else-if="page==='reviews'">最近 50 条记录按股票分组 · 展开查看每次会议</small><small v-else>{{page==='home'?'服务器时间：'+(systemHint || '—'):'当前账户最近 200 条成交'}}</small></div><button type="button" class="reload" :disabled="loading" @click="refresh">{{loading?'读取中…':'刷新'}}</button></div>
+    <div class="panel-head"><div><h2 id="workspace-title">{{title[page]}}</h2><small v-if="page==='screen'">选股时间：{{value?.latest?.ts || (value?'暂无记录':'—')}} · 查看记录不触发选股</small><small v-else-if="page==='reviews'">最近 50 条记录按股票分组 · 展开查看每次会议</small><small v-else>{{page==='home'?'服务器时间：'+(systemHint || '—') : account==='paper'?'最近 200 条模拟成交 · 页面可见时每 30 秒刷新':'当前账户最近 200 条成交'}}</small></div><button type="button" class="reload" :disabled="loading" @click="refresh">{{loading?'读取中…':'刷新'}}</button></div>
     <p v-if="error" class="notice error" role="alert">{{error}} {{value?'以下保留前次读取的结果。':''}} 页面可见时每 10 分钟重新读取，不会重新提交审核。 <a v-if="error.includes('登录已过期')" href="/login?next=v2">重新登录</a></p>
     <p v-if="!value && loading" class="notice" role="status">正在读取服务器记录…</p>
     <p v-if="note" class="notice" :class="{error:noticeBad}" role="status">{{note}}</p>
@@ -126,7 +128,10 @@ onBeforeUnmount(()=>{alive=false;stopRead?.();clearInterval(timer);cancel();post
     <template v-if="value && page==='holdings'">
       <div class="metrics"><div><span>总资产</span><b>{{money(value.snapshot.equity)}}</b></div><div><span>持仓市值</span><b>{{money(value.snapshot.market_value)}}</b></div><div><span>累计盈亏</span><b>{{money(value.snapshot.total_pnl)}}</b></div></div>
       <h3 class="table-title">当前持仓</h3><div v-if="value.snapshot.positions.length" class="table-wrap"><table><thead><tr><th>股票</th><th>持股 / 可卖</th><th>现价 / 成本</th><th>浮动盈亏</th></tr></thead><tbody><tr v-for="p in value.snapshot.positions" :key="p.symbol"><td>{{p.name}} <a v-if="isSymbol(p.symbol)" class="link quote-link" :href="'#'+account+'/market/'+p.symbol" :aria-label="'查看 '+(p.name || p.symbol)+' 行情'">行情</a><small class="symbol">{{p.symbol}}</small></td><td>{{p.shares}} / {{p.sellable}}</td><td>{{money(p.price)}} / {{money(p.avg_cost)}}</td><td>{{money(p.pnl)}}</td></tr></tbody></table></div><p v-else class="notice">当前账户为空仓。</p>
-      <h3 class="table-title">最近成交</h3><div v-if="value.trades.length" class="table-wrap"><table><thead><tr><th>日期时间</th><th>股票</th><th>方向</th><th>股数</th><th>成交价</th><th>费用</th></tr></thead><tbody><tr v-for="t in value.trades" :key="t.id"><td>{{t.ts_str}}</td><td>{{t.name}} <a v-if="isSymbol(t.symbol)" class="link quote-link" :href="'#'+account+'/market/'+t.symbol" :aria-label="'查看 '+(t.name || t.symbol)+' 行情'">行情</a><small class="symbol">{{t.symbol}}</small></td><td>{{({buy:'买入',sell:'卖出'})[t.side] || t.side}}</td><td>{{t.shares}}</td><td>{{money(t.price)}}</td><td>{{money(t.fee)}}</td></tr></tbody></table></div><p v-else class="notice">当前账户没有成交记录。</p>
+      <PaperFills v-if="account==='paper'" :trades="value.trades"/>
+      <template v-else>
+        <h3 class="table-title">最近成交</h3><div v-if="value.trades.length" class="table-wrap"><table><thead><tr><th>日期时间</th><th>股票</th><th>方向</th><th>股数</th><th>成交价</th><th>费用</th></tr></thead><tbody><tr v-for="t in value.trades" :key="t.id"><td>{{t.ts_str}}</td><td>{{t.name}} <a v-if="isSymbol(t.symbol)" class="link quote-link" :href="'#'+account+'/market/'+t.symbol" :aria-label="'查看 '+(t.name || t.symbol)+' 行情'">行情</a><small class="symbol">{{t.symbol}}</small></td><td>{{({buy:'买入',sell:'卖出'})[t.side] || t.side}}</td><td>{{t.shares}}</td><td>{{money(t.price)}}</td><td>{{money(t.fee)}}</td></tr></tbody></table></div><p v-else class="notice">当前账户没有成交记录。</p>
+      </template>
     </template>
   </section>
 </template>

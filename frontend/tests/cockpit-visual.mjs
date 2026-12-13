@@ -51,6 +51,12 @@ const srv=http.createServer((req,res)=>{
     recovery:scenario==='recovery'&&a==='paper'?recovery:null}
   else if(url.pathname==='/api/overview')data={accounts:{paper,live},indexes:['data','recovery'].includes(scenario)?quotes:[]}
   else if(url.pathname==='/api/equity')data=a==='paper'?[100000,99800,100200,100150,100600,100450,101200,101400,101290,101750,101680,101090,100150,100415,100714,100200,101000,100900,101200,101450,101300,101610,102020,102400,102345.67].map((equity,i)=>({ts:Date.parse('2026-11-30T15:00:00+08:00')/1000-(24-i)*1800,equity})):[]
+  else if(url.pathname==='/api/trades')data=a==='live'?[]:[
+    {id:7,account:'live',name:'跨账户样本',source:'ai',side:'sell',decision_id:91},
+    ...[['plan','sell',null,-8.12],['ai','buy',37,null],['rule','sell',null,0],['ai','sell',36,8.82],
+        ['manual','buy',null,null],['legacy','sell',null,null]].map(([source,side,decision_id,pnl],i)=>({
+      account:'paper',id:6-i,ts_str:'12-0'+(8-i)+' 10:21:04',name:'星河样本',symbol:'sh600694',shares:100,
+      source,side,price:12.325,amount:1232.50,fee:5.02,decision_id,pnl,note:i===0?'计划#12 测试触发，模拟退出':'仅用于隔离测试'}))]
   else if(url.pathname==='/api/watchlist')data=[{symbol:ticker.symbol,name:ticker.name,quote:ticker},{symbol:'sz000001',name:'远航样本'}]
   else if(url.pathname==='/api/stock/sh600694')data={symbol:ticker.symbol,quote:ticker,kline:bars,ma5:averages(5),ma10:averages(10),ma20:averages(20)}
   else if(url.pathname==='/api/stock/sz000001')data={symbol:'sz000001',quote:null,kline:[]}
@@ -225,10 +231,35 @@ try{
     assert.equal(await js("document.querySelectorAll('.plot canvas,.level').length"),0)
     await bounds()
   }
-  assert.deepEqual(errors,[]);assert(requests.every(([method,u])=>method==='GET' && ['/api/status','/api/autopilot','/api/overview','/api/equity','/api/committee','/api/committee/outcomes','/api/screen','/api/recovery/history','/api/recovery/status','/api/watchlist','/api/stock/sh600694','/api/stock/sz000001'].includes(u.split('?')[0])))
+  if(mode==='after'){
+    await layout(1440,900)
+    await js("location.hash='#paper/holdings'")
+    await until("document.querySelectorAll('.paper-fill').length===6")
+    await js("window.scrollTo(0,0)")
+    const fills=await js("document.querySelector('.paper-fills').innerText")
+    for(const text of ['AI 买入','AI 卖出','决策 #37','持仓计划','交易规则','手动记录','来源待核实','12.325','-8.12'])
+      assert(fills.includes(text),text)
+    assert(!fills.includes('跨账户样本'))
+    await bounds();await snap('fills-desktop')
+    await layout(390,844)
+    await js("document.querySelector('.paper-fills').scrollIntoView()")
+    await bounds();await snap('fills-mobile')
+    const beforeFilter=requests.length
+    await js("[...document.querySelectorAll('.choices button')].find(b=>b.textContent.includes('持仓计划')).click()")
+    await until("document.querySelectorAll('.paper-fill').length===1")
+    await js("document.querySelector('.paper-fill summary').click()")
+    await until("document.body.innerText.includes('计划#12 测试触发')")
+    assert(!await js("document.querySelector('.paper-fill').innerText.includes('决策 #')"))
+    assert.equal(requests.length,beforeFilter)
+    await js("location.hash='#live/holdings'")
+    await until("document.body.innerText.includes('当前账户没有成交记录')")
+    assert(!await js("document.querySelector('.paper-fills')!==null"))
+    assert.equal(requests.filter(([,u])=>u==='/api/trades?account=paper').length,1)
+  }
+  assert.deepEqual(errors,[]);assert(requests.every(([method,u])=>method==='GET' && ['/api/status','/api/autopilot','/api/overview','/api/trades','/api/equity','/api/committee','/api/committee/outcomes','/api/screen','/api/recovery/history','/api/recovery/status','/api/watchlist','/api/stock/sh600694','/api/stock/sz000001'].includes(u.split('?')[0])))
   // Resizing and reading quote chips must not add API traffic.
   const reads=mode==='before'?1:4
-  for(const endpoint of ['/api/status','/api/autopilot','/api/overview'])assert.equal(requests.filter(([,u])=>u.split('?')[0]===endpoint).length,reads,endpoint)
+  for(const endpoint of ['/api/status','/api/autopilot','/api/overview'])assert.equal(requests.filter(([,u])=>u.split('?')[0]===endpoint).length,reads+(endpoint==='/api/overview'&&mode==='after'?2:0),endpoint)
   const summary={mode, fixtureOnly:true, viewports:['1440x900','390x844',...(mode==='after'?['802x820']:[])],requests,errors,writes:0}
   await writeFile(path.join(dest,mode+'-visual-checks.json'),JSON.stringify(summary,null,2)+'\n')
   console.log('PASS '+mode+': '+summary.viewports.join(', ')+'; local fixture GETs='+requests.length+', writes=0, browser errors=0.')
