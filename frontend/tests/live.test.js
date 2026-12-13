@@ -71,3 +71,16 @@ test('费用确认取消不请求；连点只 POST 一次，复用回执，后�
   assert.deepEqual(calls.map(c=>[c.method,c.path]),[['POST','/api/committee/retry'],['GET','/api/committee?account=paper']])
   assert.deepEqual(JSON.parse(calls[0].body),{account:'paper',run_id:3})
 })
+
+test('批准复盘仅 GET，拒绝错账户、重复会议和缺失盈亏；零收益是有效结果',async()=>{
+  const row={id:7,symbol:'sz000001',finished_at:100,end_at:101,has_session:true,
+    buys:1,window:'expired',outcome:'closed',net_pnl:0,fees:5}
+  let data={account:'paper',hours:30,items:[row]}
+  const {api,calls}=fixture(()=>reply(data))
+  assert.equal((await api.outcomes('paper')).items[0].net_pnl,0)
+  await assert.rejects(api.outcomes('live'),/不匹配/)
+  for(const rows of [[row,row],[{...row,net_pnl:null}],[{...row,fees:null}],[{...row,end_at:1}]]){
+    data.items=rows;await assert.rejects(api.outcomes('paper'),/不完整/)
+  }
+  assert(calls.every(c=>c.method==='GET'&&c.path.startsWith('/api/committee/outcomes?account=')))
+})

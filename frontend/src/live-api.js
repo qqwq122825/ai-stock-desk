@@ -77,6 +77,21 @@ export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return
   }
   return {
     reviews,
+    async outcomes(a,s){
+      const result=await request('/api/committee/outcomes'+q(a),s)
+      const ts=n=>Number.isFinite(n)&&n>0&&n<8640000000000-28800
+      const count=n=>Number.isSafeInteger(n)&&n>=0
+      if (result.account!==a || !Number.isFinite(result.hours) || result.hours<=0 ||
+          !Array.isArray(result.items) || result.items.length>20 ||
+          result.items.some(x=>!validId(x?.id) || !x.symbol || !ts(x.finished_at) || !ts(x.end_at) ||
+            x.end_at<x.finished_at || typeof x.has_session!=='boolean' || !count(x.buys) ||
+            !['current','expired','superseded'].includes(x.window) ||
+            !['recorded','closed','mixed','open','order_only','unlinked','rejected'].includes(x.outcome) ||
+            (x.outcome==='closed' && (a!=='paper'||!x.buys||!Number.isFinite(x.net_pnl)||!Number.isFinite(x.fees)||x.fees<0))) ||
+          new Set(result.items.map(r=>r.id)).size!==result.items.length)
+        throw new Error('批准记录与账户不匹配或不完整')
+      return result
+    },
     async equity(a,days,s){
       if(![7,30,60].includes(days)) throw new Error('无效区间')
       const rows=list(await request('/api/equity'+q(a)+'&days='+days,s))

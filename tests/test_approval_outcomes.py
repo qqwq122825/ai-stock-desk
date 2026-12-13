@@ -1,0 +1,146 @@
+"""隔离数据库和固定时钟：批准窗口、成交归属、完整日线。"""
+import datetime as dt
+import json
+from unittest.mock import patch
+
+from test_core import Base, db, market
+import app
+from core import committee, llm
+
+
+def when(day, hour, minute=0):
+    return dt.datetime(2026, 12, day, hour, minute, tzinfo=market.CN_TZ)
+
+
+class ApprovalOutcomes(Base):
+    def setUp(self):
+        super().setUp()
+        self.sym = "sz000001"
+        self.clock = when(13, 21)
+        clock = patch.object(market, "now", side_effect=lambda: self.clock)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def add(self, rid=1, day=1, hour=10, status="approved", acct="paper", sym=None):
+        end = when(day, hour).timestamp()
+        db.run("INSERT INTO committee_runs(id,ts,finished_at,symbol,account,status,price) VALUES(?,?,?,?,?,?,?)",
+               (rid, end - 1800, end, sym or self.sym, acct, status, 10))
+        db.run("INSERT INTO committee_opinions(run_id,role,stance) VALUES(?,'technical','多')", (rid,))
+
+    def decision(self, did=10, rid=1, tid=1, status="filled", acct="paper", sym=None, oid=None):
+        a = dict(account=acct, symbol=sym or self.sym, action="buy", status=status, committee_run=rid,
+                 trade=dict(trade_id=tid), order_id=oid, error="PRIVATE_TEST")
+        db.run("INSERT INTO decisions(id,ts,results) VALUES(?,?,?)",
+               (did, when(1, 11).timestamp(), json.dumps(dict(actions=[a]))))
+
+    def trade(self, tid=1, side="buy", shares=100, amount=1000, fee=5, did=10, acct="paper", oid=None):
+        db.run("INSERT INTO trades(id,ts,account,symbol,side,shares,amount,fee,decision_id,order_id) "
+               "VALUES(?,?,?,?,?,?,?,?,?,?)",
+               (tid, when(tid, 11).timestamp(), acct, self.sym, side, shares, amount, fee, did, oid))
+
+    def items(self, account="paper"):
+        return app.api_approval_outcomes({"account": account}, {})["items"]
+
+    def test_weekend_expiry_is_not_rejection_and_get_is_read_only(self):
+        self.add(day=11, hour=16)
+        with patch.object(market, "is_trading_day", side_effect=AssertionError), \
+                patch.object(market, "get_kline", side_effect=AssertionError), \
+                patch.object(llm, "chat", side_effect=AssertionError), patch.object(db, "run", side_effect=AssertionError):
+            row = self.items()[0]
+            self.assertEqual(row["window"], "expired")
+            self.assertEqual(row["end_at"], when(12, 22).timestamp())
+            self.assertFalse(row["has_session"])
+            self.assertEqual(row["outcome"], "unlinked")
+            self.assertIsNone(row["net_pnl"])
+            self.assertEqual(self.items("live"), [])
+            with self.assertRaises(ValueError):
+                self.items("all")
+
+    def test_newer_same_symbol_error_ends_old_window_only_in_this_account(self):
+        self.add()
+        self.add(2, 1, 11, "error", "live")
+        self.add(3, 1, 12, "error", sym="sh600000")
+        self.assertEqual(self.items()[0]["window"], "expired")
+        self.add(4, 1, 13, "error")
+        row = self.items()[0]
+        self.assertEqual(row["window"], "superseded")
+        self.assertTrue(row["has_session"])
+        self.assertEqual(row["end_at"], when(1, 12, 30).timestamp())
+
+    def test_open_partial_flat_and_later_unrelated_buy(self):
+        self.add()
+        self.decision()
+        self.trade()
+        self.trade(2, "sell", 40, 450, 5, None)
+        self.assertEqual(self.items()[0]["outcome"], "open")
+        self.assertIsNone(self.items()[0]["net_pnl"])
+        self.trade(3, "sell", 60, 650, 6, None)
+        self.trade(4, did=None)
+        r = self.items()[0]
+        self.assertEqual((r["outcome"], r["fees"], r["net_pnl"]), ("closed", 16, 84))
+        self.assertNotIn("PRIVATE_TEST", json.dumps(r))
+
+    def test_mixed_costs_cannot_be_attributed(self):
+        self.add()
+        self.decision()
+        self.trade()
+        self.trade(2, did=None)
+        self.trade(3, "sell", 200, 2400, 7, None)
+        row = self.items()[0]
+        self.assertEqual((row["outcome"], row["net_pnl"]), ("mixed", None))
+
+    def test_same_day_or_symbol_does_not_prove_trade_link(self):
+        self.add()
+        self.decision(tid=2)
+        self.decision(11, acct="live")
+        self.decision(12, sym="sh600036")
+        self.trade()
+        self.trade(2, did=11)
+        self.trade(3, did=12)
+        self.assertEqual(self.items()[0]["buys"], 0)
+        self.decision(13, status="rejected")
+        self.assertEqual(self.items()[0]["outcome"], "rejected")
+
+    def test_live_order_is_not_a_fill_and_manual_ledger_is_not_an_exclusive_pnl(self):
+        self.add(acct="live")
+        self.decision(acct="live", status="pending_confirm", oid=73)
+        self.assertEqual(self.items("live")[0]["outcome"], "order_only")
+        self.trade(acct="live", oid=73)
+        self.trade(2, "sell", acct="live", did=None)
+        r = self.items("live")[0]
+        self.assertEqual((r["outcome"], r["buys"], r["net_pnl"]), ("recorded", 1, None))
+        self.assertEqual(self.items(), [])
+
+    def test_maturity_requires_all_distinct_closed_bars(self):
+        self.add()
+        self.add(2, 11, 16, sym="sh600036")
+        self.add(3, 1, 10, sym="sh600000")
+        self.add(4, 1, 14, status="error")
+        db.run("UPDATE committee_runs SET finished_at=NULL WHERE id=2")
+        self.clock = when(8, 14)
+        bars = [{"t": "2026-12-%02d" % d, "c": 20+d} for d in (1, 2, 3, 3, 4, 7, 8)]
+        with patch.object(market, "get_kline", side_effect=[bars, ValueError("fixture")]):
+            result = committee.stats(5)
+        self.assertEqual(result["runs_considered"], 3)
+        self.assertEqual(result["skipped"], dict(unfinished=1, immature=1, missing_price=1))
+        self.assertEqual(result["runs_evaluated"], 0)
+        self.assertEqual(result["roles"], [])
+        self.clock = when(8, 15)
+        with patch.object(market, "get_kline", side_effect=[bars, ValueError("fixture")]):
+            result = committee.stats(5)
+        self.assertEqual(result["runs_evaluated"], 1)
+        self.assertEqual(result["roles"][0]["avg_ret_when_bull"], 33.33)
+        for h in (0, -1, True, 250):
+            with self.assertRaises(ValueError):
+                committee.stats(h)
+
+    def test_no_shortening_to_available_history_or_zero_prices(self):
+        self.add()
+        bars = [{"t":"2026-12-%02d" % d,"c":10} for d in (1, 2, 3, 4, 7, 8, 9, 10, 11)]
+        with patch.object(market, "get_kline", return_value=bars):
+            self.assertEqual(committee.stats(10)["runs_evaluated"], 0)
+            bars[2]["c"] = None
+            self.assertEqual(committee.stats(5)["skipped"]["missing_price"], 1)
+            bars[2]["c"] = 10
+            bars[5]["c"] = 0
+            self.assertEqual(committee.stats(5)["skipped"]["missing_price"], 1)

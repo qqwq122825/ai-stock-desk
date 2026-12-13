@@ -498,6 +498,12 @@ def api_entry_watch(q, body):
     return [watch.brief(w) for w in watch.active(q.get("account"))]
 
 
+@route("GET", "/api/committee/outcomes")
+def api_approval_outcomes(q, body):
+    from core import committee
+    return committee.approval_outcomes(q.get("account", "paper"))
+
+
 @route("GET", "/api/committee")
 def api_committee_list(q, body):
     rows = db.all("SELECT id,ts,symbol,name,account,intent,mode,committee_runs.trigger,status,decision,confidence,price,error "

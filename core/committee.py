@@ -20,6 +20,7 @@ import os
 import re
 import threading
 import time
+from datetime import date, timedelta
 from concurrent.futures import ThreadPoolExecutor
 
 from . import agent, broker, db, indicators, market, news
@@ -638,25 +639,185 @@ def start_external(sym, account="paper", intent="open", trigger="external"):
 
 
 # ---------------- 统计：哪个 agent 准 ----------------
-def stats(horizon_days=10):
-    """对 horizon_days 天前完成的会议，比较各角色立场与之后实际涨跌。"""
-    runs = db.all("SELECT id,symbol,price,ts FROM committee_runs WHERE status IN ('approved','rejected') AND ts<?",
-                  (time.time() - horizon_days * 86400,))
-    perf = {}
-    kcache = {}
-    for r in runs:
-        try:
-            if r["symbol"] not in kcache:
-                kcache[r["symbol"]] = market.get_kline(r["symbol"], "day", 250)
-            kl = kcache[r["symbol"]]
-            d0 = market.datetime.fromtimestamp(r["ts"], market.CN_TZ).strftime("%Y-%m-%d")
-            after = [b for b in kl if b["t"] > d0]
-            if len(after) < 5:
-                continue
-            fut = after[min(len(after), horizon_days) - 1]["c"]
-            ret = (fut / r["price"] - 1) * 100
-        except Exception:
+def _has_regular_session(start, end):
+    """是否覆盖工作日常规盘中时段。只排除周末，不把有重叠等同于实际开市。"""
+    first = market.datetime.fromtimestamp(start, market.CN_TZ)
+    for i in range(8):  # 一周内必然会遇到工作日；无需访问行情或节假日服务。
+        day = first + timedelta(days=i)
+        if day.weekday() >= 5:
             continue
+        for hour, minute, length in ((9, 30, 120), (13, 0, 120)):
+            opening = day.replace(hour=hour, minute=minute, second=0, microsecond=0).timestamp()
+            if max(start, opening) < min(end, opening + length * 60):
+                return True
+    return False
+
+
+def _approval_fills(account, rows):
+    """只按决策回执和成交主键归因。模拟盘仅核算完整、单一来源的持仓周期。"""
+    if not rows:
+        return
+    symbols = sorted({r["symbol"] for r in rows.values()})
+    marks = ",".join("?" for _ in symbols)
+    fills = db.all("SELECT id,ts,symbol,side,shares,amount,fee,decision_id,order_id FROM trades "
+                   "WHERE account=? AND symbol IN (%s) ORDER BY id" % marks, (account, *symbols))
+    since = min(r["finished_at"] for r in rows.values())
+    decisions = db.all("SELECT id,results FROM decisions WHERE ts>=? AND results LIKE ? ORDER BY id",
+                       (since, "%committee_run%"))
+    links = {}
+    for d in decisions:
+        result = db.jloads(d["results"], {})
+        actions = result.get("actions") if isinstance(result, dict) else None
+        for a in actions if isinstance(actions, list) else []:
+            if not isinstance(a, dict) or a.get("action") != "buy" or a.get("account") != account:
+                continue
+            rid = a.get("committee_run")
+            if type(rid) is not int or rid not in rows or a.get("symbol") != rows[rid]["symbol"]:
+                continue
+            if a.get("status") == "rejected":
+                rows[rid]["rejections"] += 1
+                continue
+            trade = a.get("trade")
+            if account == "paper" and a.get("status") == "filled" and isinstance(trade, dict):
+                oid = trade.get("trade_id")
+            elif account == "live" and a.get("status") == "pending_confirm":
+                oid = a.get("order_id")
+                rows[rid]["outcome"] = "order_only"
+            else:
+                continue
+            if type(oid) is int and oid > 0:
+                links.setdefault((d["id"], oid, a["symbol"]), set()).add(rid)
+
+    # 不把未平仓、其他策略混仓、手工调整或归属不明的收益归给单次批准。
+    cycles, unknown = {}, set()
+    for t in fills:
+        sym = t["symbol"]
+        key = t["id"] if account == "paper" else t["order_id"]
+        ids = links.get((t["decision_id"], key, sym), set())
+        rid = next(iter(ids)) if len(ids) == 1 and t["side"] == "buy" else None
+        if rid and t["ts"] < rows[rid]["finished_at"]:
+            rid = None
+        if rid:
+            rows[rid]["buys"] += 1
+        if account != "paper":
+            continue  # 实盘可手工对账，不能从回填成交推导完整成本。
+        cycle = cycles.setdefault(sym, {"balance": 0, "owners": set(), "cash": 0, "fees": 0})
+        buy = t["side"] == "buy"
+        if buy:
+            cycle["owners"].add(rid)
+        if (t["side"] not in ("buy", "sell") or not t["shares"] or t["shares"] < 0
+                or not t["amount"] or t["amount"] < 0 or t["fee"] is None or t["fee"] < 0):
+            unknown.add(sym)
+        if sym in unknown:
+            continue
+        cycle["balance"] += t["shares"] if buy else -t["shares"]
+        cycle["cash"] += round(float(t["amount"]) * 100) * (-1 if buy else 1)
+        cycle["fees"] += round(float(t["fee"]) * 100)
+        if cycle["balance"] < 0:
+            unknown.add(sym)
+        elif not cycle["balance"]:
+            for owner in cycle["owners"] - {None}:
+                row = rows[owner]
+                if len(cycle["owners"]) != 1:
+                    row["outcome"] = "mixed"
+                else:
+                    row["_pnl"] += cycle["cash"] - cycle["fees"]
+                    row["_fees"] += cycle["fees"]
+            del cycles[sym]
+    for row in rows.values():
+        if not row["buys"]:
+            if row["rejections"] and row["outcome"] == "unlinked":
+                row["outcome"] = "rejected"
+            continue
+        owners = cycles.get(row["symbol"], {}).get("owners", set())
+        if account == "live":
+            row["outcome"] = "recorded"
+        elif row["symbol"] in unknown or row["outcome"] == "mixed":
+            row["outcome"] = "mixed"
+        elif row["id"] in owners:
+            row["outcome"] = "open" if len(owners) == 1 else "mixed"
+        else:
+            row.update(outcome="closed", net_pnl=row["_pnl"] / 100, fees=row["_fees"] / 100)
+
+
+def approval_outcomes(account):
+    """最近 20 次批准的只读复盘，不开会、不查实时行情、不授予或续期交易权限。"""
+    if account not in ("paper", "live"):
+        raise ValueError("账户必须为 paper 或 live")
+    hours = load_config()["committee"]["valid_hours"]
+    now = market.now().timestamp()
+    runs = db.all("SELECT id,symbol,name,finished_at FROM committee_runs "
+                  "WHERE COALESCE(NULLIF(account,''),'paper')=? AND status='approved' "
+                  "AND finished_at>0 ORDER BY id DESC LIMIT 20", (account,))
+    rows = {}
+    if runs:
+        # 与 current_review 的最新会议规则一致：同票更新的会议即使失败也不回退授权。
+        newer = db.all("SELECT id,symbol,ts FROM committee_runs WHERE id>? AND "
+                       "COALESCE(NULLIF(account,''),'paper')=? ORDER BY id DESC", (runs[-1]["id"], account))
+        next_by_symbol = {}
+        for r in newer:
+            next_by_symbol.setdefault(r["symbol"], []).append((r["id"], r["ts"]))
+        for r in runs:
+            start = r["finished_at"]
+            expiry = start + hours * 3600
+            next_ts = next((ts for rid, ts in reversed(next_by_symbol.get(r["symbol"], []))
+                            if rid > r["id"]), None)
+            replaced = next_ts is not None and next_ts <= min(expiry, now)
+            end = max(start, next_ts) if replaced else expiry
+            rows[r["id"]] = dict(r, end_at=end, has_session=_has_regular_session(start, end),
+                                 window="superseded" if replaced else "expired" if now > expiry else "current",
+                                 buys=0, rejections=0, outcome="unlinked", net_pnl=None, fees=None,
+                                 _pnl=0, _fees=0)
+        _approval_fills(account, rows)
+        for row in rows.values():
+            del row["_pnl"], row["_fees"]
+    return {"account": account, "hours": hours, "items": list(rows.values()), "as_of": now}
+
+
+def stats(horizon_days=10):
+    """独立行情观察：会议完成日收盘到第 N 根后续已收盘日线，均取同组前复权价。"""
+    if type(horizon_days) is not int or not 1 <= horizon_days < 250:
+        raise ValueError("评估周期须为 1 至 249 个交易日")
+    now = market.now()
+    runs = db.all("SELECT id,symbol,finished_at FROM committee_runs WHERE status IN ('approved','rejected')")
+    perf, kcache = {}, {}
+    skipped = {"unfinished": 0, "immature": 0, "missing_price": 0}
+    evaluated = 0
+    for r in runs:
+        if not r["finished_at"]:
+            skipped["unfinished"] += 1
+            continue
+        day = market.datetime.fromtimestamp(r["finished_at"], market.CN_TZ).date()
+        if (now.date() - day).days < horizon_days:
+            skipped["immature"] += 1
+            continue
+        sym = r["symbol"]
+        if sym not in kcache:
+            try:
+                bars = market.get_kline(sym, "day", 250)
+                history = {}
+                for bar in bars:
+                    stamp = date.fromisoformat(bar["t"])
+                    if stamp.weekday() < 5 and (stamp < now.date() or (stamp == now.date() and now.hour >= 15)):
+                        history[stamp] = bar.get("c")
+                kcache[sym] = history
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+                kcache[sym] = {}
+        history = kcache[sym]
+        if day not in history:
+            skipped["missing_price"] += 1
+            continue
+        after = sorted(d for d in history if d > day)
+        if len(after) < horizon_days:
+            skipped["immature"] += 1
+            continue
+        start, end = history[day], history[after[horizon_days - 1]]
+        prices = [start] + [history[d] for d in after[:horizon_days]]
+        if not all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in prices):
+            skipped["missing_price"] += 1
+            continue
+        ret = (end / start - 1) * 100
+        evaluated += 1
         for o in db.all("SELECT role,stance FROM committee_opinions WHERE run_id=?", (r["id"],)):
             p = perf.setdefault(o["role"], {"n": 0, "right": 0, "neutral": 0, "ret_when_bull": []})
             if o["stance"] == "多":
@@ -674,4 +835,6 @@ def stats(horizon_days=10):
                     "accuracy_pct": round(p["right"] / p["n"] * 100, 1) if p["n"] else None,
                     "avg_ret_when_bull": round(sum(p["ret_when_bull"]) / len(p["ret_when_bull"]), 2)
                     if p["ret_when_bull"] else None})
-    return {"horizon_days": horizon_days, "runs_evaluated": len(runs), "roles": out}
+    return {"horizon_days": horizon_days, "runs_evaluated": evaluated, "roles": out,
+            "runs_considered": len(runs), "skipped": skipped,
+            "basis": "完成日收盘至第 N 根后续已收盘日线的前复权涨跌，不是成交收益"}

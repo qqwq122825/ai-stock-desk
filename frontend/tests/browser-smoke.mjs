@@ -52,6 +52,7 @@ const probe=`(async()=>{
     check(nd('审核出错',0) && nd('已通过',1),'重试成功后故障计数没有更新')
     click('button','显示全部');await wait(()=>text('strong','模拟样本乙') && text('strong','模拟样本丙'))
     click('a','投研委员会');await wait(()=>text('h1','投研委员会') && text('strong','模拟样本甲'))
+    await wait(()=>has('未覆盖常规交易时段') && has('+89.00 元') && has('含费用 11.00 元'))
     check(nd('审核出错',0) && nd('已通过',1) && nd('等条件',1),'委员会按历史失败次数而不是最近结论统计')
     click('button','只看失败');await wait(()=>has('当前列表没有审核失败的股票'))
     click('button','显示全部');await wait(()=>text('strong','模拟样本甲'))
@@ -60,7 +61,8 @@ const probe=`(async()=>{
     click('a','实盘 · 只读');await wait(()=>has('这个账户尚无会议记录。'))
     await wait(()=>summary()?.innerText.includes('不在收盘恢复时段'))
     check(!summary().innerText.includes('计划检查') && !summary().innerText.includes('${plannedLabel}'),'恢复窗口已结束仍显示下次计划')
-    check(!has('模拟样本甲') && !text('button','重试审核'),'跨账户串数据或写操作')
+    await wait(()=>has('本账户尚无已完成的批准记录。'))
+    check(!has('平仓样本') && !has('模拟样本甲') && !text('button','重试审核'),'跨账户串数据或写操作')
     click('a','持仓成交');await wait(()=>has('6,789.00') && has('当前账户没有成交记录。'))
     click('a','模型用量');await wait(()=>has('尚无用量账本'))
     check(has('整套服务') && !text('a','实盘 · 只读'),'服务总账错标为个人账户')
@@ -98,6 +100,9 @@ const srv=http.createServer(async(req,res)=>{
         {...b,metering_available:true,error:null,truncated:true,malformed_lines:0,by_source:{decision:b},by_model:{'model-fixture':b}}
       break}
     case '/api/screen':data={latest:{account:a,screen_id:27,ts_epoch:screenTs,ts:'11-30 15:05',candidates:[second,base,{symbol:'FIX-C',name:'模拟样本丙'}].map((r,i)=>({...r,rank:i+1,score:7}))}};break
+    case '/api/committee/outcomes':data={account:a,hours:30,items:a==='live'?[]:[
+      {id:21,symbol:'FIX-A',name:'未成交样本',finished_at:1796975100,end_at:1797083100,window:'expired',has_session:false,buys:0,outcome:'unlinked'},
+      {id:12,symbol:'FIX-B',name:'平仓样本',finished_at:1795400000,end_at:1795508000,window:'expired',has_session:true,buys:1,outcome:'closed',net_pnl:89,fees:11}]};break
     case '/api/committee':
       if(posted) reads++
       data=a==='paper'?[...(posted?[latest()]:[]),base,second]:[];break
