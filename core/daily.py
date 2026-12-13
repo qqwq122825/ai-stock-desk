@@ -108,6 +108,34 @@ def _screen_with_retry(account, say):
             time.sleep(wait)
 
 
+def finished_reviews(account, symbols, started, now):
+    """审核前和恢复短测前共用：只认本账户、本次选股后的最新会议，不恢复交易授权。"""
+    if not symbols:
+        return {}
+    marks = ",".join("?" for _ in symbols)
+    # 先选最新会议，再判定状态。先过滤错误会错误地找回已经被替代的旧批准。
+    rows = db.all("SELECT id,symbol,ts,finished_at,status,decision,intent,final FROM committee_runs "
+                  "WHERE id IN (SELECT MAX(id) FROM committee_runs "
+                  "WHERE COALESCE(NULLIF(account,''),'paper')=? AND symbol IN (" + marks + ") "
+                  "GROUP BY symbol)", (account, *symbols))
+    results = {}
+    for r in rows:
+        if (r["intent"] != "open" or r["status"] not in ("approved", "rejected")
+                or (r["ts"] or 0) < started):
+            continue
+        final = db.jloads(r["final"], None)
+        allowed = ("buy",) if r["status"] == "approved" else ("wait", "pass")
+        if (not r["ts"] <= (r["finished_at"] or 0) <= now.timestamp()
+                or not isinstance(final, dict) or r["decision"] not in allowed
+                or final.get("decision") != r["decision"]):
+            raise ValueError("会议结论或完成时间不一致，暂停重复审核")
+        # 仅带回总结所需字段；会议号和状态以数据库为准。
+        item = {k: final[k] for k in ("decision", "summary", "gate_notes", "entry_max",
+                                      "stop_loss", "target") if k in final}
+        results[r["symbol"]] = dict(item, status=r["status"], run_id=r["id"])
+    return results
+
+
 def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, batch=None):
     say = progress or (lambda m: log.info(m))
     save = _saver(save_checkpoint)
@@ -180,13 +208,9 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
             if cached:
                 return c, cached
             # 已落库但检查点尚未来得及保存的最终结论也不重复调用模型。
-            finished = db.one("SELECT id,status,final FROM committee_runs WHERE symbol=? "
-                              "AND COALESCE(account,'paper')=? AND ts>=? "
-                              "AND status IN ('approved','rejected') ORDER BY id DESC LIMIT 1",
-                              (c["symbol"], account, cp["started_at"]))
-            if finished:
-                result = db.jloads(finished["final"], {})
-                return c, dict(result, run_id=finished["id"], status=finished["status"])
+            finished = finished_reviews(account, [c["symbol"]], cp["started_at"], now)
+            if c["symbol"] in finished:
+                return c, finished[c["symbol"]]
         say("委员会审核 %s %s（选股第%d名 %.1f分）…" % (c["name"], c["symbol"], c["rank"], c["score"]))
         options = {"batch": batch} if batch is not None else {}
         return c, committee.run_builtin(c["symbol"], account, "open", trigger="每日收盘自动", **options)

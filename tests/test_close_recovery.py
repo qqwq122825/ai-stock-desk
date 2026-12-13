@@ -516,14 +516,175 @@ class TestDailyCheckpointRecovery(Base):
         self.assertNotIn("今天没有送审", text)
         self.assertIn("失败", text)
 
+    def setup_scheduler(self):
+        from core import close_job
+        self.job = close_job
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.date = market.now()
+        self.short = Mock(return_value={"ok": False, "results": [{"code": 402}]})
+        for p in (patch.object(close_job, "DATA_DIR", td.name),
+                  patch.object(close_job, "load_config", return_value=self.cfg),
+                  patch.object(llm, "test_connection", self.short),
+                  patch.object(market, "now", side_effect=lambda: self.date)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tick(self, minutes=0):
+        # 新监控对象，进度只从磁盘读取；保留实际调度、数据库、选股检查点和汇总流程。
+        self.date += datetime.timedelta(minutes=minutes)
+        self.job._run(types.SimpleNamespace(status={}), self.date)
+        return self.job.read_state(self.date.strftime("%Y%m%d"))
+
+    def receipt(self, sym, account="paper", intent="open", status="rejected", offset=60):
+        t = self.date.timestamp() + offset
+        final = self.result(99, status)
+        final.update(reasoning="PRIVATE_TEST", status="untrusted")
+        return db.run("INSERT INTO committee_runs(ts,symbol,account,intent,status,decision,finished_at,final) "
+                      "VALUES(?,?,?,?,?,?,?,?)",
+                      (t, sym, account, intent, status, final["decision"], t+1, json.dumps(final)))
+
+    def test_all_finished_on_disk_needs_no_market_or_balance_check(self):
+        self.setup_scheduler()
+        with patch.object(daily.committee, "run_builtin", side_effect=daily.committee.MarketDataUnavailable()) as run, \
+                patch.object(daily.committee, "required_market_data") as quotes:
+            self.tick()
+            first = self.receipt("sz000001", status="approved")
+            self.receipt("sh600036")
+            self.assertEqual(self.tick(9)["status"], "retry_wait")
+            st = self.tick(1)
+            self.assertEqual((st["status"], st["probes"]), ("done", 0))
+            part = st["checkpoint"]["accounts"]["paper"]
+            self.assertEqual(part["results"]["sz000001"]["run_id"], first)
+            self.assertEqual(self.job._batch_counts(part)[0]["wait"], 1)
+            self.assertNotIn("PRIVATE_TEST", json.dumps(st))
+            self.assertIn("未测试模型连接", SENT[-1][1])
+            self.tick(20)
+            quotes.assert_not_called()
+            self.short.assert_not_called()
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(self.mocks[2].call_count, 1)
+            self.assertFalse(db.one("SELECT 1 FROM trades"))
+            self.assertFalse(db.one("SELECT 1 FROM orders"))
+
+    def test_402_partial_saved_before_probe_then_only_remaining_symbol(self):
+        self.setup_scheduler()
+        with patch.object(daily.committee, "run_builtin", side_effect=[
+                daily.committee.BalanceUnavailable(), self.result(100, "rejected")]) as run:
+            self.tick()
+            self.receipt("sz000001")
+            st = self.tick(10)
+            part = st["checkpoint"]["accounts"]["paper"]
+            self.assertEqual(self.job._batch_counts(part)[1], ["sh600036"])
+            self.assertEqual(st["probe_code"], 402)
+            self.assertEqual(run.call_count, 1)
+            self.short.return_value = {"ok": True}
+            self.tick(18)
+            self.assertEqual(self.short.call_count, 1)
+            self.assertEqual(self.tick(1)["status"], "done")
+            self.assertEqual([c.args[0] for c in run.call_args_list], ["sz000001", "sh600036"])
+            self.assertEqual(self.tick(10)["probes"], 2)
+
+    def test_restore_does_not_use_other_account_old_or_replaced_rows(self):
+        self.setup_scheduler()
+        with patch.object(daily.committee, "run_builtin", side_effect=daily.committee.BalanceUnavailable()):
+            self.tick()
+            self.receipt("sz000001", status="approved")
+            self.receipt("sz000001", status="error", offset=80)
+            self.receipt("sh600036", account="live")
+            self.receipt("sh600036", offset=-10)
+            self.receipt("sh600900")
+            st = self.tick(10)
+            self.assertEqual(st["checkpoint"]["accounts"]["paper"]["results"], {})
+            self.receipt("sh600036", intent="add")
+            self.receipt("sz000001", offset=2000)
+            st = self.tick(19)
+            self.assertEqual(st["checkpoint"]["accounts"]["paper"]["results"], {})
+            self.assertEqual(self.short.call_count, 1)  # 未来时间的回执不能当作已完成，也不盲目探测。
+            self.assertEqual(st["probes"], 2)
+
+    def test_conflicting_decision_is_not_replayed(self):
+        self.setup_scheduler()
+        with patch.object(daily.committee, "run_builtin", side_effect=daily.committee.BalanceUnavailable()) as run:
+            self.tick()
+            rid = self.receipt("sz000001")
+            db.run("UPDATE committee_runs SET decision='buy' WHERE id=?", (rid,))
+            st = self.tick(10)
+            self.assertEqual(st["checkpoint"]["accounts"]["paper"]["results"], {})
+            self.assertEqual(st["status"], "retry_wait")
+            self.short.assert_not_called()
+            self.assertEqual(run.call_count, 1)
+
+    def test_db_outage_bounded_and_no_probe_or_replay(self):
+        self.setup_scheduler()
+        with patch.object(daily.committee, "run_builtin", side_effect=daily.committee.BalanceUnavailable()) as run:
+            self.tick()
+            with patch.object(daily, "finished_reviews", side_effect=OSError("PRIVATE_TEST")):
+                for _ in range(7):
+                    st = self.tick(10)
+            self.assertEqual((st["status"], st["probes"]), ("exhausted", 6))
+            self.assertNotIn("PRIVATE_TEST", json.dumps(st))
+            self.short.assert_not_called()
+            self.assertEqual(run.call_count, 1)
+
+    def test_authorization_revoked_or_cutoff_during_database_check(self):
+        self.setup_scheduler()
+        with patch.object(daily.committee, "run_builtin", side_effect=daily.committee.BalanceUnavailable()) as run:
+            self.tick()
+            with patch.object(daily, "finished_reviews", side_effect=lambda *a: self.cfg["ai"].update(accounts=[]) or {}):
+                self.tick(10)
+            self.cfg["ai"]["accounts"] = ["paper"]
+            def late(*a):
+                self.date = self.date.replace(hour=17)
+                return {}
+            with patch.object(daily, "finished_reviews", side_effect=late):
+                self.assertEqual(self.tick(1)["status"], "exhausted")
+            self.short.assert_not_called()
+            self.assertEqual(run.call_count, 1)
+
+    def test_actual_committee_pipeline_402_until_1625_with_disk_resume(self):
+        from core import committee, operations
+        self.setup_scheduler()
+        self.cfg["screener"].update(committee_top=3, committee_parallel=3)
+        self.cfg["committee"]["debate_rounds"] = 4
+        dossier = dict(account={}, risk_limits={}, market_regime={}, fundamentals={}, existing_plan=None)
+        self.short.side_effect = lambda **kw: {"ok": self.date.hour == 16 and self.date.minute >= 25,
+                                               "results": [{"code": 402 if self.date.hour < 16 or
+                                                            self.date.minute < 25 else 200}]}
+        err = HTTPError("https://fixture.invalid", 402, "fixture", {}, None)
+        self.addCleanup(err.close)
+        with patch.object(committee, "load_config", return_value=self.cfg), \
+                patch.object(committee, "build_dossier", return_value=dossier), \
+                patch.object(operations, "failure"), patch.object(operations, "success"), \
+                patch.object(llm, "chat", side_effect=err) as chat:
+            self.tick()
+            self.assertEqual(chat.call_count, 1)
+            self.receipt("sz000001")
+            for delay in (10, 19, 19, 19, 18):
+                self.assertEqual(self.tick(delay)["status"], "retry_wait")
+            self.assertEqual(chat.call_count, 1)
+            chat.side_effect = None
+            chat.return_value = json.dumps(dict(stance="中性", summary="fixture", veto=False, decision="wait"))
+            st = self.tick(1)
+            self.assertEqual(self.date.strftime("%H:%M"), "16:31")
+            self.assertEqual((st["status"], st["attempts"], st["probes"]), ("done", 2, 5))
+            self.assertEqual(len(st["checkpoint"]["accounts"]["paper"]["results"]), 3)
+            self.tick(10)
+            self.assertEqual(chat.call_count, 1 + 2*17)
+            self.assertEqual(self.mocks[2].call_count, 1)
+            self.assertFalse(db.one("SELECT 1 FROM trades"))
+            self.assertFalse(db.one("SELECT 1 FROM orders"))
+
     def test_database_finalized_result_is_reused_after_checkpoint_gap(self):
         with patch.object(daily.committee, "run_builtin", return_value={"status": "error", "summary": "HTTP 402"}):
             self.run_close()
         cp = self.checkpoint["accounts"]["paper"]
         result = self.result(99, "rejected")
-        db.run("INSERT INTO committee_runs(ts,symbol,account,status,finished_at,final) VALUES(?,?,?,?,?,?)",
-               (cp["started_at"] + 1, "sz000001", "paper", "rejected", cp["started_at"] + 2,
-                json.dumps(result)))
+        db.run("INSERT INTO committee_runs(ts,symbol,account,intent,status,decision,finished_at,final) "
+               "VALUES(?,?,?,?,?,?,?,?)",
+               (cp["started_at"] + 1, "sz000001", "paper", "open", "rejected", "wait",
+                cp["started_at"] + 2, json.dumps(result)))
+        self.mocks[3].return_value += datetime.timedelta(minutes=10)
         with patch.object(daily.committee, "run_builtin", return_value=self.result(100)) as run:
             self.run_close()
         self.assertEqual([call.args[0] for call in run.call_args_list], ["sh600036"])

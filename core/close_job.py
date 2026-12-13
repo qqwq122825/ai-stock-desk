@@ -85,6 +85,34 @@ def _symbols(part):
                 and re.fullmatch(r"(?:sh|sz|bj)[0-9]{6}", x["symbol"])))
 
 
+def _restore_finished(st, cfg, now):
+    """短测前按原批次补齐已落库的结论；只用于进度和收盘汇总，不授予交易权限。"""
+    cp = st["checkpoint"]
+    order = cp.get("account_order") or []
+    ready = bool(order)
+    for account in order:
+        if account not in ("paper", "live") or account not in cfg["ai"]["accounts"]:
+            ready = False
+            continue
+        part = cp.get("accounts", {}).get(account, {})
+        if part.get("complete"):
+            continue
+        started = part.get("started_at")
+        symbols = _symbols(part)
+        if (not part.get("screen") or not symbols or len(symbols) != len(part["picked"])
+                or type(started) not in (int, float) or not 0 < started <= now.timestamp()
+                or market.datetime.fromtimestamp(started, market.CN_TZ).date() != now.date()):
+            ready = False
+            continue
+        results = part["results"]
+        pending = [s for s in symbols if s not in results]
+        if pending:
+            results.update(daily.finished_reviews(account, pending, started, now))
+        if _batch_counts(part)[1]:
+            ready = False
+    return ready
+
+
 def _market_targets(st, cfg):
     """只复查本日、本批、仍获授权且上次确实缺行情的未完成股票。"""
     cp = st["checkpoint"]
@@ -314,13 +342,35 @@ def _run(monitor, now):
         cutoff = current.replace(hour=17, minute=0, second=0, microsecond=0)
         return current.strftime("%Y%m%d") == day and next_ts < cutoff.timestamp()
 
-
+    summary_only = False
     if st["attempts"]:
         if not llm.enabled():
             monitor.status["daily"] = "收盘恢复暂停：内置模型已关闭或未配置"
             return
         st.pop("probe_code", None)
         st.pop("probe_interval", None)
+        try:
+            summary_only = _restore_finished(st, cfg, now)
+        except Exception as exc:
+            # 无法区分已完成和待审时不能盲跑；复查故障也受原有次数和截止时间限制。
+            log.warning("收盘结果核对失败: %s", type(exc).__name__)
+            st.update(status="retry_wait", probes=st["probes"] + 1,
+                      next_retry=market.now().timestamp() + RETRY_SECONDS)
+            if st["probes"] >= MAX_PROBES or not next_within_window(market.now(), st["next_retry"]):
+                stop_recovery("收盘结果核对失败，已达复查上限或截止时间，未调用模型。")
+                return
+            monitor.status["daily"] = st["message"] = "收盘结果核对失败，10 分钟后复查，未调用模型。"
+            save()
+            return
+        now, cfg = market.now(), load_config()
+        if now.strftime("%Y%m%d") != day or not _window(now):
+            stop_recovery("结果核对结束时已超过当日窗口，未调用模型。")
+            return
+        if (not cfg["screener"].get("auto_daily", True) or not _plan_authorized(st, cfg)
+                or not llm.enabled()):
+            return
+
+    if st["attempts"] and not summary_only:
         st.update(status="retry_wait", probes=st["probes"] + 1,
                   next_retry=now.timestamp() + RETRY_SECONDS,
                   message="等待恢复：检查行情和模型连接，未重跑委员会")
@@ -411,4 +461,6 @@ def _run(monitor, now):
         _write(marker, day)
         monitor.status["daily"] = st["message"]
         if st["attempts"] > 1:
-            notify.send("收盘流程已恢复", "模型连接恢复后，未完成的收盘审核已补齐；未触发交易。", kind="system")
+            message = ("已从保存的审核结果补齐收盘汇总，本次未测试模型连接、未重新审核或交易。"
+                       if summary_only else "模型连接恢复后，未完成的收盘审核已补齐；未触发交易。")
+            notify.send("收盘流程已恢复", message, kind="system")
