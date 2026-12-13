@@ -34,3 +34,26 @@ test('收盘任务必须同日、监控在线、复查时间未过期才显示',
   for(const patch of [{state:'done'},{account:'live'},{monitor_running:false},{day:'20981231'},{next_check_at:p.next_check_at-600}])assert.equal(read(patch),'')
   assert.equal(read({},true),'')
 })
+
+const expired={account:'paper',symbol:'sz000001',prior:44,expired_at:t-86000,state:'expired'}
+const hint={...expired,id:91,at:t-100,state:'prompted'}
+const card=(r,stale)=>brief({recheck:r},stale).recheck
+test('到期并非复核，未明确决定不称观望',()=>{
+  assert.match(card(expired).title,/暂无复核回执/)
+  assert.equal(card(hint).title,'已提醒 AI')
+  assert.equal(card({...hint,state:'hold'}).title,'AI 选择观望')
+  assert.equal(card({...hint,account:'live'}),null)
+  assert.equal(card({...hint,at:t-86500,expired_at:t-90000}),null)
+  assert.equal(card(expired,true),null)
+})
+test('新审核、审核批准和成交逐级核实',()=>{
+  const r={...hint,run:55}
+  for(const [state,word] of [['referred','已送审'],['declined','未通过'],['error','出错'],['approved','审核通过'],['rejected','被拒']]){
+    const row=card({...r,state})
+    assert(row.title.includes(word))
+    assert.equal(row.link,'#paper/reviews')
+  }
+  const fill={...r,state:'filled',trade_id:18}
+  assert.equal(card(fill).link,'#paper/holdings')
+  for(const change of [{trade_id:0},{run:44},{prior:0},{at:NaN},{symbol:'x'}])assert.equal(card({...fill,...change}),null)
+})

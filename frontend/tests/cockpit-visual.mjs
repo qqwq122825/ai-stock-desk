@@ -49,6 +49,7 @@ const srv=http.createServer((req,res)=>{
   else if(url.pathname==='/api/autopilot'&&['live','paper'].includes(a))data={ai_accounts:['paper'],llm_enabled:true,market_open:false,trading_day:true,phase_note:scenario==='recovery'?'今天已收盘':'9:30 开盘后开始',
     today:scenario==='recovery'?{committee:6,approved:1,decisions:0}:{committee:0,approved:0,decisions:0},steps,
     paper_brief:scenario==='offline'?null:{account:'paper',
+      recheck:{account:'paper',prior:44,symbol:'sz000001',expired_at:Date.parse('2026-12-01T06:00:00+08:00')/1000,state:'expired'},
       items:[{id:57,at:1796000400,symbol:'sz000001',name:'远航样本',state:'rejected',side:'buy',denial:'entry',reason:'走势转强，等待回踩确认。'},
         {id:56,at:1796000340,side:'buy',symbol:'sz000001',state:'referred',run:48}],
       trade:{id:4,account:'paper',side:'sell',source:'plan',name:'演示持仓',symbol:'sh600694',price:12.325,shares:100,ts:1796000000,note:'跌破持仓计划的止损价'},
@@ -138,7 +139,10 @@ try{
   await js('document.fonts.ready.then(()=>true)');await bounds();await snap('desktop-paper')
   if(mode==='after'){
     const brief=await js("document.querySelector('.paper-brief').innerText")
-    for(const word of ['决策速览','超过入场价上限','走势转强','持仓计划','100 股 × 12.325','402 后有成功调用','余额或额度不足'])assert(brief.includes(word),word)
+    for(const word of ['决策速览','到期复核','原批准 #44','今日暂无复核回执','超过入场价上限','走势转强','持仓计划','100 股 × 12.325','402 后有成功调用','余额或额度不足'])assert(brief.includes(word),word)
+    assert.equal(await js("document.querySelector('.review-strip h3 a').getAttribute('href')"),'#paper/market/sz000001')
+    await js("document.querySelector('.review-strip').scrollIntoView({block:'center'})")
+    await snap('review-desktop');await js("scrollTo(0,0)")
     const prior= requests.length
     await js("document.querySelector('.paper-brief summary').click()")
     await until("document.querySelector('.paper-brief').innerText.includes('已送审 #48')")
@@ -158,6 +162,8 @@ try{
   }
   await layout(390,844);await bounds();await snap('mobile-paper')
   if(mode==='after'){
+    await js("document.querySelector('.review-strip').scrollIntoView({block:'center'})")
+    await snap('review-mobile');await js("scrollTo(0,0)")
     await layout(802,820);await bounds();assert(await js("document.querySelector('.activity').getBoundingClientRect().top>=document.querySelector('.equity-panel').getBoundingClientRect().bottom"));await snap('tablet-paper')
     await js("document.querySelector('.equity-panel .switches button').click()")
     await until("document.querySelector('.equity-panel .switches button')?.getAttribute('aria-pressed')==='true' && document.querySelector('.equity-panel svg')")

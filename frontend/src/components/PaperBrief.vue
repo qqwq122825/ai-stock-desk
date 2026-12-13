@@ -4,6 +4,7 @@ import {paperBrief} from '../paper-brief.js'
 const props=defineProps({auto:Object,system:Object,stale:Boolean})
 const brief=computed(()=>paperBrief(props.auto,props.system,props.stale))
 const first=computed(()=>brief.value?.items[0])
+const review=computed(()=>brief.value?.recheck)
 const trade=computed(()=>brief.value?.trade)
 </script>
 <template>
@@ -46,6 +47,18 @@ const trade=computed(()=>brief.value?.trade)
       <p v-else class="meta">接口成功不等于审核通过或成交。</p>
       <a v-if="brief.check" href="#paper/screen">收盘任务计划复查：{{brief.check}} →</a>
     </div>
+    <div class="review-strip" v-if="review">
+      <div>
+        <h3>到期复核 · <a :href="'#paper/market/'+review.symbol">{{review.symbol}}</a></h3>
+        <span class="meta">原批准 #{{review.prior}} · {{review.expired}} 到期</span>
+      </div>
+      <div>
+        <strong :class="review.tone">{{review.title}}</strong>
+        <span class="meta" v-if="review.decision">{{review.decision}}<template v-if="review.review"> → {{review.review}}</template></span>
+        <p>{{review.detail}}</p>
+      </div>
+      <a :href="review.link">{{review.link==='#paper/holdings'?'查看成交':'查看审核'}} →</a>
+    </div>
   </section>
   <p v-else class="brief-missing">决策速览暂不可用，<a href="/?tools=paper#feed">查看决策记录 →</a></p>
 </template>
@@ -68,6 +81,12 @@ const trade=computed(()=>brief.value?.trade)
 .paper-brief details{margin-top:7px}
 .paper-brief article{border-top:1px solid var(--desk-edge);margin-top:9px;padding-top:8px}
 .paper-brief article .meta{display:block;margin-bottom:3px}
-@media(max-width:980px){.paper-brief{grid-template-columns:repeat(2,minmax(0,1fr))}.paper-brief .brief-cell:last-child{grid-column:1/-1;border-left:none;border-top:1px solid var(--desk-edge)}}
+@media(max-width:980px){.paper-brief{grid-template-columns:repeat(2,minmax(0,1fr))}.paper-brief .brief-cell:nth-child(3){grid-column:1/-1;border-left:none;border-top:1px solid var(--desk-edge)}}
 @media(max-width:620px){.paper-brief{grid-template-columns:minmax(0,1fr)}.brief-cell{padding:12px 14px}.brief-cell+.brief-cell{border-left:none;border-top:1px solid var(--desk-edge)}.brief-head{margin-bottom:6px}}
+.review-strip{grid-column:1/-1;display:grid;grid-template-columns:minmax(215px,1fr) 2.4fr auto;align-items:center;gap:8px 18px;padding:14px 19px;border-top:1px solid var(--desk-edge);background:rgba(111,185,248,.045);overflow-wrap:anywhere}
+.review-strip h3{margin:0 0 3px;font-size:14px}
+.review-strip h3 a{font-size:14px;font-variant-numeric:tabular-nums}
+.review-strip p{margin:0}
+.review-strip strong{display:inline;margin-right:9px;font-size:14px}
+@media(max-width:720px){.review-strip{grid-template-columns:minmax(0,1fr);padding:14px}.review-strip .meta{display:block}}
 </style>

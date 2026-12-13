@@ -63,8 +63,35 @@ export function paperBrief(auto,system,stale=false){
   const check=!stale&&p?.account==='paper'&&p.state==='waiting'&&p.monitor_running===true&&ts(next)&&next>now &&
     next>Date.now()/1000 && /^\d{8}$/.test(p.day) && p.day===String(system.now).slice(0,10).replaceAll('-','') &&
     new Date(next*1000+28800000).toISOString().slice(0,10).replaceAll('-','')===p.day
-  return {items,empty:Array.isArray(b.items)&&!b.items.length?'近 30 条记录中未见相关决策':'决策回执暂不可用',
+  return {recheck:recheck(b.recheck,now,stale),items,empty:Array.isArray(b.items)&&!b.items.length?'近 30 条记录中未见相关决策':'决策回执暂不可用',
     trade:fill(b.trade),tradeEmpty:b.trade_unavailable||b.trade!=null?'成交信息待核实':'暂无自动成交记录',
     channels,usage:!b.channels?'用量记录不可用':b.partial?'仅部分记录':'近 7 天',
     check:check?when(next):'',balance:b.channels?.decision?.state==='balance'}
+}
+
+// 今日的复核链与普通最新决策分开。缺少必要关联或快照已失效时，不声称已执行。
+function recheck(r,now,stale){
+  if(stale || !Number.isFinite(now) || r?.account!=='paper' || !isSymbol(r.symbol) ||
+     !id(r.prior) || !ts(r.expired_at) || r.expired_at>now+60) return null
+  const base={symbol:r.symbol,prior:r.prior,expired:when(r.expired_at),link:'#paper/reviews',tone:''}
+  if(r.state==='expired' && r.id==null && r.run==null)return {...base,title:'今日暂无复核回执',
+    detail:'旧批准未覆盖常规交易时段。盘中符合条件才会提醒 AI，买入仍须重新审核。'}
+  const day=t=>Math.floor((t+28800)/86400)
+  if(!id(r.id) || !ts(r.at) || r.at<=r.expired_at || r.at>now+60 || day(r.at)!==day(now))return null
+  const decision=when(r.at).slice(-5)+' 巡检 #'+r.id
+  const run=id(r.run)&&r.run>r.prior
+  const view={...base,decision,title:'已提醒 AI',detail:'未核实该股的模拟盘决定，不视为观望或买入。'}
+  if(r.run!=null && !run)return null
+  if(r.state==='hold' && !run)return {...view,title:'AI 选择观望',detail:text(r.reason)||'本轮未提出模拟买入。'}
+  if(run)view.review='新审核 #'+r.run
+  if(r.state==='rejected')return {...view,title:'买入被拒',tone:'warn',
+    detail:r.denial==='authorization'?'账户或复核授权条件不符':denied(r.denial)}
+  if(!run)return r.state==='prompted'?view:null
+  if(r.state==='referred')return {...view,title:'已送审',detail:'尚未核实最终审核结论。'}
+  if(r.state==='error')return {...view,title:'新审核出错',tone:'warn',detail:'未形成有效结论，不代表否决。'}
+  if(r.state==='declined')return {...view,title:'新审核未通过',detail:'本次审核没有买入授权。'}
+  if(r.state==='approved')return {...view,title:'新审核通过',detail:'尚未核实对应的模拟成交。'}
+  if(r.state==='filled' && id(r.trade_id))return {...view,title:'模拟买入已成交',tone:'good',
+    detail:'已核对模拟成交 #'+r.trade_id,link:'#paper/holdings'}
+  return null
 }

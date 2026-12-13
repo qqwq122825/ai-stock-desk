@@ -103,3 +103,114 @@ class TestPaperBrief(Base):
         self.assertTrue(result["trade_unavailable"])
         self.assertNotIn("PRIVATE", str(result))
         self.assertEqual(result["items"][0]["reason"], "观望")
+
+
+class TestPaperRecheckBrief(Base):
+    def setUp(self):
+        super().setUp()
+        from core import config
+        from datetime import datetime
+        config.save_config({"committee": {"valid_hours": 30}})
+        self.now = datetime(2026, 12, 14, 10, tzinfo=market.CN_TZ).timestamp()
+        self.sym = "sz000001"
+        self.old = self.review(self.now - 66*3600 - 900, "每日收盘自动")
+        self.hint = dict(symbol=self.sym, prior_run_id=self.old, account="paper")
+        self.buy = dict(action="buy", symbol=self.sym, accounts=["paper"])
+        db.run("INSERT OR REPLACE INTO watchlist VALUES(?,?,?,?,?)", (self.sym, "样本", "", "daily-close", self.now))
+
+    def review(self, t, trigger="门禁:llm:local"):
+        return db.run("INSERT INTO committee_runs(ts,finished_at,symbol,account,mode,intent,trigger,status,decision) "
+                      "VALUES(?,?,?,?,?,?,?,?,?)", (t-5, t, self.sym, "paper", "builtin", "open", trigger, "approved", "buy"))
+
+    def trace(self, req=None, reply=None, callback=None):
+        did = db.run("INSERT INTO decisions(ts,payload,agent) VALUES(?,?,?)",
+                     (self.now - (5 if callback else 60), json.dumps({"actions": req or []}),
+                      "committee#%d" % callback if callback else "llm:local"))
+        res = dict(decision_id=did, actions=reply or [])
+        if not callback:
+            res["session_recheck"] = self.hint
+        db.run("UPDATE decisions SET results=? WHERE id=?", (json.dumps(res), did))
+        return did
+
+    def peek(self):
+        return autopilot._paper_recheck(self.now)
+
+    def test_expired_without_session_is_not_a_decision(self):
+        with patch.object(db, "run") as writes, patch.object(llm, "chat") as model:
+            v = self.peek()
+            self.assertEqual(v["state"], "expired")
+            self.assertNotIn("id", v)
+            self.assertEqual(v["prior"], self.old)
+            writes.assert_not_called()
+            model.assert_not_called()
+        db.run("UPDATE committee_runs SET finished_at=?", (self.now - 68*3600,))
+        self.assertIsNone(self.peek())
+
+    def test_newer_meeting_hides_preview(self):
+        self.review(self.now - 10)
+        self.assertIsNone(self.peek())
+
+    def test_no_false_hold_or_live_reason(self):
+        self.trace([dict(symbol=self.sym, action="hold", reason="unscoped"),
+                    dict(symbol=self.sym, action="hold", accounts=["live"], reason="PRIVATE")])
+        self.assertEqual(self.peek()["state"], "prompted")
+        self.assertNotIn("reason", self.peek())
+        self.assertNotIn("PRIVATE", str(self.peek()))
+
+    def test_hold_exact_stock_and_day(self):
+        self.trace([dict(action="hold", symbol="000001", accounts=["paper"], reason="观察")])
+        self.assertEqual(self.peek()["state"], "hold")
+        self.assertEqual(self.peek()["reason"], "观察")
+        self.assertIsNone(autopilot._paper_recheck(self.now+86400))
+
+    def test_wrong_prior_and_duplicate(self):
+        self.hint["prior_run_id"] = True
+        self.trace()
+        self.assertIsNone(self.peek())
+        self.hint["prior_run_id"] = self.old
+        self.trace()
+        self.assertIsNone(self.peek())
+
+    def test_rejection_uses_structured_code(self):
+        self.trace([self.buy], [dict(action="buy", account="paper", symbol=self.sym,
+                                     status="rejected", reason="通过", denial_source="confidence")])
+        self.assertEqual(self.peek()["denial"], "confidence")
+        self.assertEqual(self.peek()["state"], "rejected")
+
+    def refer(self):
+        rid = self.review(self.now-20)
+        self.trace([self.buy], [dict(action="buy", account="paper", symbol=self.sym,
+                                     status="committee_running", committee_run=rid)])
+        return rid
+
+    def test_review_is_not_a_fill(self):
+        rid = self.refer()
+        self.assertEqual(self.peek()["state"], "approved")
+        for status, label in (("running", "referred"), ("rejected", "declined"), ("error", "error")):
+            db.run("UPDATE committee_runs SET status=? WHERE id=?", (status, rid))
+            self.assertEqual(self.peek()["state"], label)
+        db.run("UPDATE committee_runs SET account='live' WHERE id=?", (rid,))
+        self.assertEqual(self.peek()["state"], "prompted")
+
+    def test_callback_and_trade_link(self):
+        rid = self.refer()
+        tid = db.run("INSERT INTO trades(ts,account,symbol,side,source) VALUES(?,?,?,?,?)",
+                     (self.now-2, "paper", self.sym, "buy", "ai"))
+        trade = dict(trade_id=tid, side="buy", symbol=self.sym, account="paper")
+        did = self.trace([self.buy], [dict(action="buy", account="paper", symbol=self.sym, trade=trade,
+                                           status="filled", committee_run=rid)], callback=rid)
+        self.assertEqual(self.peek()["state"], "approved")
+        db.run("UPDATE trades SET decision_id=? WHERE id=?", (did, tid))
+        self.assertEqual(self.peek()["state"], "filled")
+        self.assertEqual(self.peek()["trade_id"], tid)
+        for field, val in (("source", "manual"), ("account", "live"), ("symbol", "sz000002"), ("side", "sell")):
+            db.run("UPDATE trades SET source='ai',account='paper',symbol=?,side='buy' WHERE id=?", (self.sym, tid))
+            db.run("UPDATE trades SET " + field + "=? WHERE id=?", (val, tid))
+            self.assertEqual(self.peek()["state"], "approved")
+
+    def test_followup_rejected_not_bought(self):
+        rid = self.refer()
+        self.trace([self.buy], [dict(action="buy", account="paper", symbol=self.sym, status="rejected",
+                                     denial_source="entry", committee_run=rid)], callback=rid)
+        self.assertEqual(self.peek()["state"], "rejected")
+        self.assertEqual(self.peek()["denial"], "entry")

@@ -209,6 +209,129 @@ def _call_brief(now):
     return latest, partial
 
 
+def _paper_recheck(now):
+    """今日定时复核与其回执。未见回执时仅展示一条历史到期事实，不预测是否会触发。"""
+    from . import committee
+    dt = market.datetime.fromtimestamp(now, market.CN_TZ)
+    if dt.weekday() >= 5:
+        return
+    midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    since = midnight - (3 if dt.weekday() == 0 else 1) * 86400
+    hours = load_config()["committee"]["valid_hours"]
+    if type(hours) not in (int, float) or not 0 < hours < float("inf"):
+        return
+    # 标记由服务端写入 results；payload 中模型自述不能作为复核依据。
+    rows = db.all("SELECT id,ts,payload,results FROM decisions WHERE ts>=? AND ts<=? "
+                  "AND results LIKE ? ORDER BY id DESC LIMIT 3", (midnight, now, '%"session_recheck"%'))
+    matches = []
+    for d in rows:
+        res = db.jloads(d["results"])
+        hint = res.get("session_recheck") if isinstance(res, dict) else None
+        if isinstance(hint, dict) and hint.get("account") == "paper":
+            matches.append((d, res, hint))
+    if len(matches) > 1 or len(rows) == 3:
+        return
+    query = ("SELECT id,symbol,finished_at FROM committee_runs WHERE account='paper' AND mode='builtin' "
+             "AND trigger=? AND intent='open' AND status='approved' AND decision='buy' "
+             "AND finished_at>=? AND finished_at<?")
+    params = ("每日收盘自动", since, since + 86400)
+    before = now
+    if matches:
+        d, res, hint = matches[0]
+        if (not _positive(hint.get("prior_run_id")) or not _symbol(hint.get("symbol"))
+                or not _positive(res.get("decision_id")) or res["decision_id"] != d["id"]):
+            return
+        query += " AND id=? AND symbol=?"
+        params += (hint["prior_run_id"], hint["symbol"])
+        before = d["ts"]
+    else:
+        query += (" AND symbol IN (SELECT symbol FROM watchlist) AND id IN "
+                  "(SELECT MAX(id) FROM committee_runs WHERE COALESCE(NULLIF(account,''),'paper')='paper' "
+                  "GROUP BY symbol)")
+    for old in db.all(query + " ORDER BY id DESC LIMIT 30", params):
+        end = old["finished_at"] + hours * 3600
+        if (not _symbol(old["symbol"]) or not _positive(old["id"]) or end >= before
+                or committee._has_regular_session(old["finished_at"], end)):
+            continue
+        out = dict(account="paper", prior=old["id"], symbol=old["symbol"], expired_at=end, state="expired")
+        if matches:
+            out.update(id=d["id"], at=d["ts"], state="prompted")
+            _recheck_outcome(out, db.jloads(d["payload"]), res, now)
+        return out
+
+
+def _recheck_outcome(out, payload, res, now):
+    """提醒、观望、买入意向、审核结果、成交分开核实；不按同股最近一次成交猜关联。"""
+    from . import committee
+    sym = out["symbol"]
+
+    def same(a):
+        try:
+            return market.normalize(a.get("symbol")) == sym
+        except ValueError:
+            return False
+
+    req = payload.get("actions", []) if isinstance(payload, dict) else None
+    acts = res.get("actions")
+    if not (isinstance(req, list) and isinstance(acts, list) and all(isinstance(a, dict) for a in req + acts)):
+        return
+    asks = [a for a in req if same(a) and a.get("accounts") == ["paper"]]
+    replies = [a for a in acts if same(a) and a.get("account") == "paper"]
+    if len(asks) == 1 and not replies and str(asks[0].get("action")).lower() == "hold":
+        out.update(state="hold", reason=_short(asks[0].get("reason")))
+        return
+    if len(replies) != 1 or replies[0].get("action") != "buy":
+        return
+    a = replies[0]
+    if a.get("status") == "rejected":
+        out.update(state="rejected", denial=committee._denial_source(replies))
+        return
+    rid = a.get("committee_run")
+    if (len(asks) != 1 or str(asks[0].get("action")).lower() != "buy" or not _positive(rid)
+            or rid <= out["prior"] or a.get("status") not in ("committee_running", "filled")):
+        return
+    run = db.one("SELECT ts,finished_at,status,decision FROM committee_runs WHERE id=? AND account='paper' "
+                 "AND symbol=? AND mode='builtin' AND intent='open'", (rid, sym))
+    if not run or not out["expired_at"] < run["ts"] <= now:
+        return
+    out.update(run=rid, state="referred")
+    if not run["finished_at"] or not run["ts"] <= run["finished_at"] <= now:
+        return
+    if run["status"] in ("rejected", "error"):
+        out.update(state="declined" if run["status"] == "rejected" else "error")
+        return
+    if run["status"] != "approved" or run["decision"] != "buy":
+        return
+    out.update(state="approved")
+    did = out["id"]
+    if a["status"] == "committee_running":
+        follow = db.all("SELECT id,results FROM decisions WHERE id>? AND ts>=? AND ts<=? AND agent=? LIMIT 2",
+                        (did, run["finished_at"], now, "committee#%d" % rid))
+        if len(follow) != 1:
+            return
+        did = follow[0]["id"]
+        result = db.jloads(follow[0]["results"])
+        if not isinstance(result, dict) or result.get("decision_id") != did:
+            return
+        replies = result.get("actions")
+        if not isinstance(replies, list) or len(replies) != 1 or not isinstance(replies[0], dict):
+            return
+        a = replies[0]
+        if (a.get("account") != "paper" or a.get("symbol") != sym or a.get("action") != "buy"
+                or not _positive(a.get("committee_run")) or a["committee_run"] != rid):
+            return
+        if a.get("status") == "rejected":
+            out.update(state="rejected", denial=committee._denial_source(replies))
+            return
+    trade = a.get("trade")
+    tid = trade.get("trade_id") if isinstance(trade, dict) else None
+    if (a.get("status") == "filled" and _positive(tid) and trade.get("account") == "paper"
+            and trade.get("side") == "buy" and trade.get("symbol") == sym and db.one(
+                "SELECT id FROM trades WHERE id=? AND decision_id=? AND source='ai' AND account='paper' "
+                "AND symbol=? AND side='buy' AND ts>=? AND ts<=?", (tid, did, sym, run["finished_at"], now))):
+        out.update(state="filled", trade_id=tid)
+
+
 def _paper_brief(now):
     # 独立降级：统计读取失败不能影响主快照，更不能触发一次模型请求。
     brief = {"account": "paper"}
@@ -224,6 +347,10 @@ def _paper_brief(now):
         brief["channels"], brief["partial"] = _call_brief(now)
     except Exception:
         brief["channels"] = None
+    try:
+        brief["recheck"] = _paper_recheck(now)
+    except Exception:
+        brief["recheck"] = None
     return brief
 
 
