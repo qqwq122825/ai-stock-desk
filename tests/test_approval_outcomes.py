@@ -41,6 +41,60 @@ class ApprovalOutcomes(Base):
     def items(self, account="paper"):
         return app.api_approval_outcomes({"account": account}, {})["items"]
 
+    def log_actions(self, did, actions, replies=(), at=None):
+        db.run("INSERT INTO decisions(id,ts,payload,results) VALUES(?,?,?,?)",
+               (did, (at or when(1, 11)).timestamp(), json.dumps(dict(actions=actions)),
+                json.dumps(dict(actions=list(replies)))))
+
+    def test_trace_scope_dedupe_and_no_explanation_leak(self):
+        self.add()
+        a = dict(symbol="000001.SZ", action="hold", reason="PRIVATE_TEST")
+        self.log_actions(10, [a, a])
+        self.log_actions(11, [dict(a, accounts=["live"])])
+        self.log_actions(12, [dict(a, symbol="sh600000")])
+        self.log_actions(13, [dict(a, accounts=["paper"])])
+        self.log_actions(14, [dict(a, action="buy")], [
+            dict(symbol=self.sym, account="live", action="buy", status="rejected")])
+        row = self.items()[0]
+        self.assertEqual(row["trace"], dict(decisions=5, holds=1, unscoped_holds=1, last_hold=13,
+                                            requests=0, denied=0, reviewing=0, incomplete=0))
+        self.assertNotIn("PRIVATE_TEST", str(row))
+        self.assertEqual(row["outcome"], "unlinked")
+
+    def test_unlinked_receipts_do_not_claim_approval_rejection_or_fill(self):
+        self.add()
+        req = dict(symbol="000001", action="buy")
+        denial = dict(req, account="paper", status="rejected", error="PRIVATE_TEST")
+        self.log_actions(1, [req], [denial, denial])
+        self.log_actions(2, [req], [dict(denial, status="committee_running")])
+        r = self.items()[0]
+        self.assertEqual((r["trace"]["requests"], r["trace"]["denied"], r["trace"]["reviewing"]), (2, 1, 1))
+        self.assertEqual((r["rejections"], r["buys"], r["outcome"]), (0, 0, "unlinked"))
+        self.assertNotIn("PRIVATE_TEST", str(r))
+
+    def test_trace_replaced_end_exclusive_and_no_future(self):
+        self.add()
+        self.add(2, 1, 13, "error")
+        for i, at in enumerate([when(1, 9), when(1, 10), when(1, 12, 29), when(1, 12, 30), when(2, 14)]):
+            self.log_actions(i+1, [], at=at)
+        self.clock = when(1, 11)
+        self.assertEqual(self.items()[0]["trace"]["decisions"], 1)
+        self.clock = when(3, 11)
+        self.assertEqual(self.items()[0]["trace"]["decisions"], 2)
+
+    def test_trace_unavailable_or_partial_is_not_absence(self):
+        self.add()
+        self.log_actions(1, [dict(symbol=self.sym, action="buy", accounts=["paper"])])
+        self.log_actions(2, [], [])
+        db.run("UPDATE decisions SET results='{}', payload='bad' WHERE id=2")
+        self.log_actions(3, [], [{}])
+        self.log_actions(4, [{"action": "buy"}])
+        self.assertEqual(self.items()[0]["trace"]["incomplete"], 4)
+        with patch.object(db, "all", return_value=[{}]*2001):
+            rows = {1: dict(finished_at=1, end_at=2)}
+            committee._approval_trace("paper", rows, 2)
+            self.assertIsNone(rows[1]["trace"])
+
     def test_weekend_expiry_is_not_rejection_and_get_is_read_only(self):
         self.add(day=11, hour=16)
         with patch.object(market, "is_trading_day", side_effect=AssertionError), \

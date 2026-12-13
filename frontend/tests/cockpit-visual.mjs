@@ -45,6 +45,8 @@ const srv=http.createServer((req,res)=>{
   else if(url.pathname==='/api/screen')data={latest:{account:a,ts:'12-01 15:08',candidates:stocks}}
   else if(url.pathname==='/api/committee/outcomes')data={account:a,hours:30,items:a==='live'?[]:[
       {id:21,symbol:'FIX-A',name:'未成交样本',finished_at:1796975100,end_at:1797083100,window:'expired',has_session:false,buys:0,outcome:'unlinked'},
+      {id:17,symbol:'FIX-C',name:'观望样本',finished_at:1795400000,end_at:1795508000,window:'expired',has_session:true,buys:0,outcome:'unlinked',
+        trace:{decisions:23,holds:0,unscoped_holds:1,last_hold:384,requests:0,denied:0,reviewing:0,incomplete:0}},
       {id:12,symbol:'FIX-B',name:'平仓样本',finished_at:1795400000,end_at:1795508000,window:'expired',has_session:true,buys:1,outcome:'closed',net_pnl:89,fees:11}]}
   else if(url.pathname==='/api/committee')data=reviewRows
   else if(url.pathname==='/api/recovery/status')data={account:a,state:'outside_window',day:'20261201',label:'当日自动恢复窗口已结束',next_check_at:null,interval_sec:600,pending_symbols:[],monitor_running:true}
@@ -139,6 +141,8 @@ try{
     await bounds();await snap('candidates-failures-mobile')
     await js("document.querySelector('a[href=\"#paper/reviews\"]').click()")
     await until("document.querySelector('.follow')?.innerText.includes('+89.00 元')")
+    const trace=await js("document.querySelector('.follow .trace')?.innerText")
+    assert.match(trace,/全系统 23 条决策.*观望 1 次.*#384.*1 次未指定账户.*未见本账户对该股发起买入/)
     await bounds();await snap('outcomes-mobile')
     await layout(1440,900);await bounds();await snap('outcomes-desktop')
   }

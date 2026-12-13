@@ -740,6 +740,94 @@ def _approval_fills(account, rows):
             row.update(outcome="closed", net_pnl=row["_pnl"] / 100, fees=row["_fees"] / 100)
 
 
+def _approval_trace(account, rows, now):
+    """只看时间窗内的结构化动作。全局决策数不是该账户或该股票的评估次数。"""
+    windows = list(rows.values())
+    for row in windows:
+        row["trace"] = dict(decisions=0, holds=0, unscoped_holds=0, last_hold=None,
+                            requests=0, denied=0, reviewing=0, incomplete=0)
+    # 仅取至多 20 个有效区间，不扫描两次批准之间的整段历史。超过上限不伪报零。
+    ranges = " OR ".join("(ts>=? AND ts<=?)" for _ in windows)
+    params = tuple(t for r in windows for t in (r["finished_at"], min(now, r["end_at"])))
+    batch = db.all("SELECT id,ts,payload,results FROM decisions WHERE " + ranges +
+                   " ORDER BY ts,id LIMIT 2001", params)
+    if len(batch) > 2000:
+        for row in windows:
+            row["trace"] = None
+        return
+
+    def unpack(raw, key):
+        data = db.jloads(raw, None)
+        if not isinstance(data, dict):
+            return None
+        actions = data.get("actions", [] if key == "payload" else None)
+        if actions is None and key == "payload":
+            return []
+        if isinstance(actions, list) and all(isinstance(a, dict) for a in actions):
+            return actions
+        return None
+
+    def symbol(a):
+        try:
+            return market.normalize(a.get("symbol"))
+        except ValueError:
+            return None
+
+    for d in batch:
+        actions = unpack(d["payload"], "payload")
+        receipts = unpack(d["results"], "results")
+        for row in windows:
+            if not row["finished_at"] <= d["ts"] <= row["end_at"]:
+                continue
+            if row["window"] == "superseded" and d["ts"] == row["end_at"]:
+                continue
+            trace, sym = row["trace"], row["symbol"]
+            trace["decisions"] += 1
+            incomplete = actions is None or receipts is None
+            if any(a.get("action") not in ("buy", "sell") or a.get("account") not in ("paper", "live")
+                   or not symbol(a) for a in receipts or []):
+                incomplete = True
+            matched = [a for a in receipts or [] if a.get("action") == "buy" and
+                       a.get("account") == account and symbol(a) == sym]
+            # 已执行请求用回执的实际盘别，不按今天的授权猜历史默认账户。
+            if matched:
+                trace["requests"] += 1
+                trace["denied"] += int(any(a.get("status") == "rejected" for a in matched))
+                trace["reviewing"] += int(any(a.get("status") == "committee_running" for a in matched))
+            scoped = unscoped = False
+            for a in actions or []:
+                side = str(a.get("action")).lower()
+                if side not in ("hold", "buy", "sell"):
+                    incomplete = True
+                    continue
+                target = symbol(a)
+                if side == "buy" and not target:
+                    incomplete = True
+                if target != sym:
+                    continue
+                accounts = a.get("accounts")
+                if accounts is not None:
+                    if not isinstance(accounts, list) or not accounts or not all(
+                            ac in ("paper", "live") for ac in accounts):
+                        incomplete = True
+                        continue
+                    if account not in accounts:
+                        continue
+                if side == "hold":
+                    if accounts is None:
+                        unscoped = True
+                    else:
+                        scoped = True
+                elif side == "buy" and not matched:
+                    if accounts is not None or not any(
+                            b.get("action") == "buy" and symbol(b) == sym for b in receipts or []):
+                        incomplete = True
+            if scoped or unscoped:
+                trace["holds" if scoped else "unscoped_holds"] += 1
+                trace["last_hold"] = d["id"]
+            trace["incomplete"] += int(incomplete)
+
+
 def approval_outcomes(account):
     """最近 20 次批准的只读复盘，不开会、不查实时行情、不授予或续期交易权限。"""
     if account not in ("paper", "live"):
@@ -769,6 +857,7 @@ def approval_outcomes(account):
                                  buys=0, rejections=0, outcome="unlinked", net_pnl=None, fees=None,
                                  _pnl=0, _fees=0)
         _approval_fills(account, rows)
+        _approval_trace(account, rows, now)
         for row in rows.values():
             del row["_pnl"], row["_fees"]
     return {"account": account, "hours": hours, "items": list(rows.values()), "as_of": now}

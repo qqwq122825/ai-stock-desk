@@ -81,10 +81,15 @@ export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return
       const result=await request('/api/committee/outcomes'+q(a),s)
       const ts=n=>Number.isFinite(n)&&n>0&&n<8640000000000-28800
       const count=n=>Number.isSafeInteger(n)&&n>=0
+      const validTrace=t=>t==null || (
+        [t.decisions,t.requests,t.holds,t.unscoped_holds,t.denied,t.reviewing,t.incomplete].every(count) &&
+        t.holds+t.unscoped_holds<=t.decisions && t.requests<=t.decisions && t.incomplete<=t.decisions &&
+        t.denied<=t.requests && t.reviewing<=t.requests &&
+        (t.holds+t.unscoped_holds ? validId(t.last_hold) : t.last_hold===null))
       if (result.account!==a || !Number.isFinite(result.hours) || result.hours<=0 ||
           !Array.isArray(result.items) || result.items.length>20 ||
           result.items.some(x=>!validId(x?.id) || !x.symbol || !ts(x.finished_at) || !ts(x.end_at) ||
-            x.end_at<x.finished_at || typeof x.has_session!=='boolean' || !count(x.buys) ||
+            x.end_at<x.finished_at || typeof x.has_session!=='boolean' || !count(x.buys) || !validTrace(x.trace) ||
             !['current','expired','superseded'].includes(x.window) ||
             !['recorded','closed','mixed','open','order_only','unlinked','rejected'].includes(x.outcome) ||
             (x.outcome==='closed' && (a!=='paper'||!x.buys||!Number.isFinite(x.net_pnl)||!Number.isFinite(x.fees)||x.fees<0))) ||

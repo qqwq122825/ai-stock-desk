@@ -84,3 +84,16 @@ test('批准复盘仅 GET，拒绝错账户、重复会议和缺失盈亏；零�
   }
   assert(calls.every(c=>c.method==='GET'&&c.path.startsWith('/api/committee/outcomes?account=')))
 })
+
+test('批准后决策按决策去重，不接受负数、虚假回执数量或缺少观望编号',async()=>{
+  const trace={decisions:2,holds:0,unscoped_holds:1,last_hold:384,requests:1,denied:1,reviewing:0,incomplete:0}
+  const row={id:7,symbol:'sz000001',finished_at:100,end_at:101,has_session:true,
+    buys:0,window:'expired',outcome:'unlinked',trace}
+  const {api}=fixture(()=>reply({account:'paper',hours:30,items:[row]}))
+  for(const x of [trace,null,undefined]){
+    row.trace=x;assert.equal((await api.outcomes('paper')).items[0].id,7)
+  }
+  for(const x of [{holds:2},{denied:2},{last_hold:null},{incomplete:-1},{requests:3},{reviewing:2}]){
+    row.trace={...trace,...x};await assert.rejects(api.outcomes('paper'),/不完整/)
+  }
+})
