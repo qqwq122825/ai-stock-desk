@@ -102,6 +102,53 @@ def _add(bucket, row):
     bucket["known_usage_calls" if known else "unknown_usage_calls"] += 1
 
 
+def _tail(max_bytes):
+    """同一上限和截行处理用于模型用量及收盘复查。"""
+    with _lock, open(PATH, "rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        truncated = size > max_bytes
+        start = max(0, size - max_bytes)
+        handle.seek(max(0, start - 1))
+        cut_first = start > 0 and handle.read(1) != b"\n"
+        raw = handle.read(size - start)  # stable upper bound even during concurrent appends
+        if cut_first:
+            raw = raw.partition(b"\n")[2]
+    return raw, truncated
+
+
+def close_402(days, now):
+    """全系统收盘窗口的 402 旁证，不按账户或标的归因，不推算余额。"""
+    from .market import CN_TZ, datetime
+    observed = {day: set() for day in days}
+    if not observed:
+        return observed, "unused"
+    try:
+        raw, partial = _tail(4_000_000)
+    except OSError:
+        return observed, "unavailable"
+    if not raw:
+        return observed, "unavailable"
+    for line in raw.splitlines():
+        try:
+            row = json.loads(line)
+            if not isinstance(row, dict) or type(row.get("ts")) not in (int, float):
+                raise ValueError
+            ts = row["ts"]
+            if (not 0 <= ts <= now or row.get("status") != 402 or row.get("ok") is not False):
+                continue
+            source = row.get("source")
+            if source != "connection_test" and not (source in _sources and source.startswith("committee")):
+                continue
+            local = datetime.fromtimestamp(ts, CN_TZ)
+            day = local.strftime("%Y%m%d")
+            if day in observed and 1505 <= local.hour * 100 + local.minute < 1700:
+                observed[day].add("probe" if source == "connection_test" else "committee")
+        except (ValueError, TypeError, OverflowError, OSError, RecursionError):
+            partial = True
+    return observed, "partial" if partial else "read"
+
+
 def summary(hours=24, max_bytes=8_000_000):
     """Read-only, bounded tail summary; truncation/malformed rows are explicit."""
     hours = min(8760, max(1, float(hours)))
@@ -111,16 +158,7 @@ def summary(hours=24, max_bytes=8_000_000):
                truncated=False, malformed_lines=0, error=None, metering_available=False,
                note="仅统计已记录且供应商返回的 token；缺失为未知，不估算金额；连接成功不代表交易成功")
     try:
-        with _lock, open(PATH, "rb") as handle:
-            handle.seek(0, os.SEEK_END)
-            size = handle.tell()
-            out["truncated"] = size > max_bytes
-            start = max(0, size - max_bytes)
-            handle.seek(max(0, start - 1))
-            cut_first = start > 0 and handle.read(1) != b"\n"
-            raw = handle.read(size - start)  # stable upper bound even during concurrent appends
-            if cut_first:
-                raw = raw.partition(b"\n")[2]
+        raw, out["truncated"] = _tail(max_bytes)
         out["metering_available"] = True
     except FileNotFoundError:
         return out

@@ -77,6 +77,26 @@ export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return
   }
   return {
     reviews,
+    async closeHistory(a,s){
+      const x=await request('/api/recovery/history'+q(a),s)
+      const fields=['planned','completed','approved','wait','rejected','pending']
+      const count=n=>Number.isSafeInteger(n)&&n>=0
+      const counts=v=>v && fields.every(k=>count(v[k])) && v.completed+v.pending===v.planned &&
+        v.completed===v.approved+v.wait+v.rejected
+      if(x?.account!==a || !counts(x.totals) || !count(x.skipped) || !['unused','read','partial','unavailable'].includes(x.usage) ||
+         !Array.isArray(x.items) || x.items.length>5 || x.items.some(r=>
+          !counts(r) || !validId(r.screen_id) || !/^\d{8}$/.test(r.day) || typeof r.day!=='string' ||
+          !Array.isArray(r.causes) || r.causes.some(v=>!['balance','market','other'].includes(v)) ||
+          !Array.isArray(r.system_402) || r.system_402.some(v=>!['probe','committee'].includes(v)) ||
+          typeof r.stopped!=='boolean' || [r.no_position,r.probe_402].some(v=>v!==undefined && typeof v!=='boolean') ||
+          !Array.isArray(r.pending_symbols) || new Set(r.pending_symbols).size!==r.pending ||
+          r.pending_symbols.length!==r.pending || r.pending_symbols.some(v=>typeof v!=='string'||!/^(sh|sz|bj)\d{6}$/.test(v))) ||
+         new Set(x.items.map(r=>r.screen_id)).size!==x.items.length ||
+         x.items.some((r,i)=>i>0&&r.day>=x.items[i-1].day) ||
+         fields.some(k=>x.items.reduce((n,r)=>n+r[k],0)!==x.totals[k]))
+        throw new Error('收盘批次与账户不匹配或统计不完整')
+      return x
+    },
     async outcomes(a,s){
       const result=await request('/api/committee/outcomes'+q(a),s)
       const ts=n=>Number.isFinite(n)&&n>0&&n<8640000000000-28800

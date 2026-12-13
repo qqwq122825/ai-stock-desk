@@ -43,6 +43,15 @@ const srv=http.createServer((req,res)=>{
   else if(url.pathname==='/api/overview')data={accounts:{paper,live},indexes:['data','recovery'].includes(scenario)?quotes:[]}
   else if(url.pathname==='/api/equity')data=a==='paper'?[100000,99800,100200,100150,100600,100450,101200,101400,101290,101750,101680,101090,100150,100415,100714,100200,101000,100900,101200,101450,101300,101610,102020,102400,102345.67].map((equity,i)=>({ts:Date.parse('2026-11-30T15:00:00+08:00')/1000-(24-i)*1800,equity})):[]
   else if(url.pathname==='/api/screen')data={latest:{account:a,ts:'12-01 15:08',candidates:stocks}}
+  else if(url.pathname==='/api/recovery/history'){
+    const totals={planned:30,completed:5,approved:1,wait:2,rejected:2,pending:25}
+    const items=[11,10,9,8,7].map(d=>{
+      const sent=[11,10,8].includes(d),done=d===11,pending=done?5:sent?10:0
+      return {day:'202612'+String(d).padStart(2,'0'),screen_id:16+d,planned:sent?10:0,completed:done?5:0,approved:done?1:0,wait:done?2:0,rejected:done?2:0,pending,
+        system_402:sent?['probe']:[],causes:done?['market']:[],stopped:sent,no_position:!sent,pending_symbols:Array.from({length:pending},(_,i)=>'sz00000'+i)}
+    })
+    data={account:a,totals,items,usage:'read',skipped:0}
+  }
   else if(url.pathname==='/api/committee/outcomes')data={account:a,hours:30,items:a==='live'?[]:[
       {id:21,symbol:'FIX-A',name:'未成交样本',finished_at:1796975100,end_at:1797083100,window:'expired',has_session:false,buys:0,outcome:'unlinked'},
       {id:17,symbol:'FIX-C',name:'观望样本',finished_at:1795400000,end_at:1795508000,window:'expired',has_session:true,buys:0,outcome:'unlinked',
@@ -144,9 +153,19 @@ try{
     const trace=await js("document.querySelector('.follow .trace')?.innerText")
     assert.match(trace,/全系统 23 条决策.*观望 1 次.*#384.*1 次未指定账户.*未见本账户对该股发起买入/)
     await bounds();await snap('outcomes-mobile')
-    await layout(1440,900);await bounds();await snap('outcomes-desktop')
+    await until("document.querySelector('.batches')?.innerText.includes('20.0%')")
+    assert.match(await js("document.querySelector('.batches').innerText"),/25 项未完成/)
+    assert.match(await js("document.querySelector('.batches').innerText"),/3 个收盘时段出现 402/)
+    await js("document.querySelector('.batches .toggle').click()")
+    await until("document.querySelector('.batches')?.innerText.includes('仓位上限为零')")
+    await js("document.querySelector('.batches summary').click()")
+    await until("document.querySelector('.batches').innerText.includes('sz000004')")
+    await bounds();await snap('batch-mobile')
+    await layout(1440,900);await bounds();await snap('batch-desktop')
+    await js("document.querySelector('.batches .toggle').click()")
+    await snap('outcomes-desktop')
   }
-  assert.deepEqual(errors,[]);assert(requests.every(([method,u])=>method==='GET' && ['/api/status','/api/autopilot','/api/overview','/api/equity','/api/committee','/api/committee/outcomes','/api/screen','/api/recovery/status'].includes(u.split('?')[0])))
+  assert.deepEqual(errors,[]);assert(requests.every(([method,u])=>method==='GET' && ['/api/status','/api/autopilot','/api/overview','/api/equity','/api/committee','/api/committee/outcomes','/api/screen','/api/recovery/history','/api/recovery/status'].includes(u.split('?')[0])))
   // Resizing and reading quote chips must not add API traffic.
   const reads=mode==='before'?1:4
   for(const endpoint of ['/api/status','/api/autopilot','/api/overview'])assert.equal(requests.filter(([,u])=>u.split('?')[0]===endpoint).length,reads,endpoint)

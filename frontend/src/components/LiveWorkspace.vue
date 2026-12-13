@@ -5,6 +5,7 @@ import {createReadResource} from '../resource.js'
 import ReviewStatus from './ReviewStatus.vue'
 import LiveDetails from './LiveDetails.vue'
 import CockpitHero from './CockpitHero.vue'
+import BatchHistory from './BatchHistory.vue'
 import ApprovalOutcomes from './ApprovalOutcomes.vue'
 import ReviewRecovery from './ReviewRecovery.vue'
 import {startReadRecovery} from '../read-recovery.js'
@@ -91,6 +92,7 @@ onBeforeUnmount(()=>{alive=false;stopRead?.();clearInterval(timer);cancel();post
 </script>
 <template>
   <CockpitHero v-if="value && page==='home'" :data="value" :account="account" :stale="!!error"/>
+  <BatchHistory v-if="page==='reviews' && value" :account="account" :snapshot="value"/>
   <ApprovalOutcomes v-if="page==='reviews' && value" :account="account" :snapshot="value"/>
   <section class="panel" aria-labelledby="workspace-title">
     <div class="panel-head"><div><h2 id="workspace-title">{{title[page]}}</h2><small v-if="page==='screen'">选股时间：{{value?.latest?.ts || (value?'暂无记录':'—')}} · 查看记录不触发选股</small><small v-else-if="page==='reviews'">最近 50 条记录按股票分组 · 展开查看每次会议</small><small v-else>{{page==='home'?'服务器时间：'+(systemHint || '—'):'当前账户最近 200 条成交'}}</small></div><button type="button" class="reload" :disabled="loading" @click="refresh">{{loading?'读取中…':'刷新'}}</button></div>

@@ -97,3 +97,16 @@ test('批准后决策按决策去重，不接受负数、虚假回执数量或�
     row.trace={...trace,...x};await assert.rejects(api.outcomes('paper'),/不完整/)
   }
 })
+
+test('收盘历史仅 GET，跨盘、重复批次、分项不符、未完成代码重复不予展示',async()=>{
+  const totals={planned:3,completed:1,approved:0,wait:1,rejected:0,pending:2}
+  const r={...totals,day:'20261211',screen_id:27,stopped:true,causes:[],system_402:['probe'],pending_symbols:['sh600036','sz000001']}
+  let data={items:[r],account:'paper',totals,usage:'read',skipped:0}
+  const {api,calls}=fixture(()=>reply(data))
+  assert.equal((await api.closeHistory('paper')).totals.wait,1)
+  await assert.rejects(api.closeHistory('live'),/统计不完整/)
+  for(const items of [[r,r],[{...r,completed:2}],[{...r,pending_symbols:['sz000001','sz000001']}],[{...r,approved:1,wait:0}]]){
+    data.items=items;await assert.rejects(api.closeHistory('paper'),/统计不完整/)
+  }
+  assert(calls.every(c=>c.method==='GET'&&c.path.startsWith('/api/recovery/history?account=')))
+})

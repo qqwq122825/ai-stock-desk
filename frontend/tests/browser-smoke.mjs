@@ -91,6 +91,8 @@ const srv=http.createServer(async(req,res)=>{
     case '/api/autopilot':data={today:{committee:0},steps:[]};break
     case '/api/overview':data={accounts:{paper:acc('paper'),live:acc('live')}};break
     case '/api/trades':data=[];break
+    case '/api/recovery/history':data={account:a,skipped:0,items:[],usage:'unused',
+      totals:{planned:0,completed:0,approved:0,wait:0,rejected:0,pending:0}};break
     case '/api/recovery/status': assert(['paper','live'].includes(a)); data=recovery(a);break
     case '/api/llm/usage':{
       const b={calls:2,successes:1,failures:1,unknown_usage_calls:1,

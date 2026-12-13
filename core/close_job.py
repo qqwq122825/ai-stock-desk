@@ -152,6 +152,61 @@ def _batch_counts(part):
     return counts, pending
 
 
+def batch_history(account):
+    """最近五个有原始选股清单的收盘批次。只读本地检查点，不调用行情、交易或模型。"""
+    from datetime import timedelta
+    from . import llm_usage
+    if account not in ("paper", "live"):
+        raise ValueError("账户必须为 paper 或 live")
+    now = market.now()
+    seen, items, skipped = set(), [], 0
+    totals = dict(planned=0, completed=0, approved=0, wait=0, rejected=0, pending=0)
+    for offset in range(30):
+        day = (now.date() - timedelta(days=offset)).strftime("%Y%m%d")
+        try:
+            st = read_state(day)
+            if not st:
+                continue
+            cp = st["checkpoint"]
+            part = cp.get("accounts", {}).get(account)
+            if part is None:
+                continue
+            screen = part["screen"]
+            sid = screen["screen_id"]
+            if (type(sid) is not int or sid <= 0 or sid in seen
+                    or screen.get("account", account) != account or account not in cp.get("account_order", [account])
+                    or not isinstance(part["picked"], list) or not isinstance(part["results"], dict)):
+                raise ValueError
+            picks = part["picked"]
+            if any(not isinstance(c, dict) or not isinstance(c.get("symbol"), str)
+                   or not re.fullmatch(r"(?:sh|sz|bj)[0-9]{6}", c["symbol"]) for c in picks):
+                raise ValueError
+            for sym in _symbols(part):
+                record = part["results"].get(sym)
+                if record is None:
+                    continue
+                if (not isinstance(record, dict) or (record.get("status"), record.get("decision")) not in
+                        (("approved", "buy"), ("approved", "add"), ("rejected", "wait"), ("rejected", "pass"))):
+                    raise ValueError
+            counts, pending = _batch_counts(part)
+            counts["pending"] = len(pending)
+            row = dict(counts, day=day, screen_id=sid, pending_symbols=pending,
+                       stopped=st["status"] == "exhausted", probe_402=st.get("probe_code") == 402)
+            items.append(row)
+            seen.add(sid)
+            for key in totals:
+                totals[key] += counts[key]
+            if len(items) == 5:
+                break
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+            skipped += 1
+    signals, coverage = llm_usage.close_402([x["day"] for x in items], now.timestamp())
+    for item in items:
+        item["system_402"] = sorted(signals[item["day"]])
+    return dict(account=account, as_of=now.timestamp(), totals=totals, items=items,
+                skipped=skipped, usage=coverage)
+
+
 def recovery_status(monitor, account):
     """Snapshot only: no timer, quotes, model/SQL call, retries or notification on GET."""
     if account not in ("paper", "live"):

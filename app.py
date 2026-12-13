@@ -447,6 +447,12 @@ def api_screen(q, body):
     return screener.start_async("网页", body.get("account", "paper"))
 
 
+@route("GET", "/api/recovery/history")
+def api_close_history(q, body):
+    from core import close_job
+    return close_job.batch_history(q.get("account", "paper"))
+
+
 @route("GET", "/api/recovery/status")
 def api_recovery_status(q, body):
     from core import close_job
