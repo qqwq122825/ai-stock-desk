@@ -371,6 +371,16 @@ def api_llm(q, body):
     return llm.decide(trigger=body.get("trigger", "网页手动触发"), focus=body.get("focus"))
 
 
+@route("GET", "/api/backtest/compare")
+def api_compare_daily(q, body):
+    from core import backtest
+    sym = q.get("symbol", "")
+    days = q.get("days", "120")
+    if not re.fullmatch(r"(?:sh|sz|bj)[0-9]{6}", sym) or days not in ("60", "120", "250"):
+        raise ApiError("请选择一只股票和支持的日线区间")
+    return backtest.compare_daily(sym, int(days))
+
+
 @route("POST", "/api/backtest")
 def api_backtest(q, body):
     from core import backtest

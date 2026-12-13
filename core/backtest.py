@@ -43,7 +43,7 @@ def _pseudo_quote(sym, kl, i):
             "suspended": False, "time": b["t"].replace("-", "") + "150000", "fetched_at": 0}
 
 
-def run_one(inst, sym, kl, cash=10000.0, position_pct=0.95, warmup=60, fees=None):
+def run_one(inst, sym, kl, cash=10000.0, position_pct=0.95, warmup=60, fees=None, *, strict=False):
     fees = fees or load_config()["fees"]
     sym = market.normalize(sym)
     cash0 = cash
@@ -96,6 +96,8 @@ def run_one(inst, sym, kl, cash=10000.0, position_pct=0.95, warmup=60, fees=None
             try:
                 sig = inst.on_bar(sym, q, window, indicators.summarize(window))
             except Exception:
+                if strict:
+                    raise
                 sig = None
             for s in (sig if isinstance(sig, list) else [sig]):
                 if not pending and s and s["side"] == ("sell" if shares else "buy"):
@@ -162,3 +164,32 @@ def run(strategy, symbols, days=500, params=None, cash=10000.0, position_pct=0.9
             "beat_buy_hold": sum(1 for r in ok if r["excess_pct"] > 0),
         }
     return {"summary": summary, "results": results}
+
+
+def compare_daily(symbol, days):
+    """同一股票、同一批已收盘日线、同一费用表；不读取账户，也不采用自定义策略。"""
+    from strategies.builtin import MACross, MACDCross, KDJSignal, Resonance
+
+    sym = market.normalize(symbol)
+    if days not in (60, 120, 250):
+        raise ValueError("不支持的回测区间")
+    warmup = 60
+    now = market.now()
+    today = now.date().isoformat()
+    # 留一根余量排除盘中日线；与行情图的光标、盘中报价无关。
+    bars = market.get_kline(sym, "day", days + warmup + 1)
+    closed = [b for b in bars if b["t"] < today or (b["t"] == today and now.hour >= 15)]
+    sample = closed[-(days + warmup):]
+    available = max(0, len(sample) - warmup)
+    base = {"symbol": sym, "requested": days, "days": available, "warmup": warmup}
+    if available < 2:
+        return dict(base, rows=[], state="insufficient")
+    fees = load_config()["fees"]
+    results = []
+    for cls in (MACross, MACDCross, KDJSignal, Resonance):
+        r = run_one(cls(), sym, sample, warmup=warmup, fees=fees, strict=True)
+        results.append(dict(strategy=cls.name, **{k: r[k] for k in (
+            "return_pct", "excess_pct", "max_drawdown_pct", "trades", "win_rate_pct",
+            "fees", "holding_at_end", "blocked_sells", "pending_exit", "trade_log")}))
+    return dict(base, state="ready", start=sample[warmup]["t"], end=sample[-1]["t"],
+                buy_hold_pct=round((sample[-1]["c"] / sample[warmup]["c"] - 1) * 100, 2), rows=results)

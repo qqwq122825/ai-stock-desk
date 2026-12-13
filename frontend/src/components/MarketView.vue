@@ -1,5 +1,6 @@
 <script setup>
 import {ref,computed,watch,onBeforeUnmount,onMounted} from 'vue'
+import DailyCompare from './DailyCompare.vue'
 import {liveApi} from '../live-api.js'
 import {createReadResource} from '../resource.js'
 import {isSymbol,parseSymbol,periods,chartOptions,loadCharts,indicatorReadout} from '../market.js'
@@ -14,6 +15,10 @@ const readout=computed(()=>indicatorReadout(data.value,cursor.value??undefined))
 function locate(row){
   if(row.name!=='均线')lower.value=row.name
   selectBar(row.last.index)
+}
+function locateTrade(index){
+  selectBar(index)
+  plot.value?.scrollIntoView({block:'center'})
 }
 function selectBar(i){
   if(!data.value||!Number.isInteger(i)||i<0||i>=data.value.bars.length)return
@@ -117,6 +122,7 @@ onBeforeUnmount(()=>{clear();stock.cancel();watchRows.cancel()})
           <button v-for="(name,key) in periods" :key="key" :aria-pressed="key===period" @click="period=key">{{name}}</button>
         </div>
         <template v-if="data">
+          <DailyCompare v-if="period==='day'" :key="selected" :symbol="selected" :bars="data.bars" @locate="locateTrade"/>
           <div ref="plot" role="img" :aria-label="label+' '+periods[period]+'，截至 '+data.bars.at(-1).t" class="plot"></div>
           <p v-if="chartError" role="alert">图表未能加载。<button @click="render">重试图表</button></p>
           <div class="periods"><button v-for="k in ['成交量','MACD','KDJ']" :key="k" :aria-pressed="k===lower" @click="lower=k">{{k}}</button><small>K 线截至 {{data.bars.at(-1).t}}</small></div>

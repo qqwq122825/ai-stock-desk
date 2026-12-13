@@ -67,6 +67,18 @@ const srv=http.createServer((req,res)=>{
       account:'paper',id:6-i,ts_str:'12-0'+(8-i)+' 10:21:04',name:'星河样本',symbol:'sh600694',shares:100,
       source,side,price:12.325,amount:1232.50,fee:5.02,decision_id,pnl,note:i===0?'计划#12 测试触发，模拟退出':'仅用于隔离测试'}))]
   else if(url.pathname==='/api/watchlist')data=[{symbol:ticker.symbol,name:ticker.name,quote:ticker},{symbol:'sz000001',name:'远航样本'}]
+  else if(url.pathname==='/api/backtest/compare'){
+    const requested=Number(url.searchParams.get('days')),days=Math.min(requested,bars.length)
+    const buy={date:bars.at(-6).t,side:'buy',shares:500,price:14.36,why:'均线上穿'}
+    const sell={date:bars.at(-2).t,side:'sell',price:14.77,shares:500,pnl:190.02,why:'均线下穿',signal_date:bars.at(-4).t,blocked_opens:1}
+    data={symbol:ticker.symbol,state:'ready',days,requested,warmup:60,start:bars.at(-days).t,end:bars.at(-1).t,buy_hold_pct:4.27,
+      rows:['ma_cross','macd','kdj','resonance'].map((strategy,i)=>({
+        strategy,return_pct:[1.9,-2,0,3.8][i],excess_pct:[-2.37,-6.27,-4.27,-.47][i],max_drawdown_pct:[-5,-4,0,-3][i],
+        fees:[14.98,5,0,5][i],trades:i===0?1:0,win_rate_pct:i===0?100:null,blocked_sells:i<2?1:0,
+        holding_at_end:i===1||i===3,trade_log:i===0?[buy,sell]:i===2?[]:[{...buy,why:'样本入场'}],
+        pending_exit:i===1?{signal_date:bars.at(-2).t,why:'MACD 死叉',blocked_opens:1,side:'sell'}:null
+      }))}
+  }
   else if(url.pathname==='/api/stock/sh600694')data={symbol:ticker.symbol,quote:ticker,kline:bars,ma5:averages(5),ma10:averages(10),ma20:averages(20),macd,kdj}
   else if(url.pathname==='/api/stock/sz000001')data={symbol:'sz000001',quote:null,kline:[]}
   else if(url.pathname==='/api/screen')data={latest:{account:a,ts:'12-01 15:08',candidates:stocks}}
@@ -267,7 +279,31 @@ try{
       await until("document.querySelector('.plot canvas') && document.querySelector('.periods:last-of-type button:nth-child("+i+")').ariaPressed==='true'")
     }
     assert.equal(requests.filter(([,p])=>p.startsWith('/api/stock/')).length,1)
-    await js("scrollTo(0,0)")
+    const comparisons=()=>requests.filter(([,url])=>url.startsWith('/api/backtest/compare'))
+    assert.equal(comparisons().length,0)
+    await js("document.querySelector('.compare .toggle').click()")
+    await until("document.querySelectorAll('.compare .result').length===4")
+    await js("document.querySelector('.compare').scrollIntoView({block:'center'})")
+    assert.match(await js("document.querySelector('.compare').innerText"),/受阻 1 次后成交/)
+    assert.match(await js("document.querySelector('.compare .explanation').innerText"),/只平仓 1 次/)
+    await bounds();await snap('compare-desktop')
+    await js("document.querySelectorAll('.compare .result')[1].click()")
+    await until("document.querySelector('.compare .pending')?.innerText.includes('期末待卖')")
+    await layout(390,844);await js("document.querySelector('.compare').scrollIntoView({block:'center'})")
+    assert.match(await js("document.querySelector('.compare .explanation').innerText"),/持仓浮动/)
+    await bounds();await snap('compare-mobile')
+    await js("document.querySelectorAll('.compare .result')[2].click()")
+    await until("document.querySelector('.compare').innerText.includes('区间内没有成交')")
+    assert.deepEqual(comparisons(),[['GET','/api/backtest/compare?symbol=sh600694&days=120']])
+    await js("document.querySelector('.windows button').click()")
+    await until("document.querySelector('.compare .interval')?.innerText.includes('60 根')")
+    await js("document.querySelector('.compare .result').click()")
+    await until("document.querySelector('.compare .locate')")
+    await js("document.querySelector('.compare .locate').click()")
+    await until("document.querySelector('.comparison').innerText.includes('历史回看')")
+    assert.equal(await js("document.querySelector('.evidence time').textContent"),bars.at(-2).t)
+    assert.equal(comparisons().length,2)
+    await js("document.querySelector('.replay button:last-child').click();scrollTo(0,0)")
     await layout(390,844);await bounds();await snap('market-mobile')
     await js("document.querySelector('.evidence').scrollIntoView({block:'center'});document.querySelector('.replay button').click()")
     await until("document.querySelector('.comparison').innerText.includes('历史回看')")
@@ -278,6 +314,7 @@ try{
     assert.equal(requests.filter(([,p])=>p.includes('period=week')).length,1)
     assert(await js("document.querySelector('.comparison').innerText.includes('最新一根')"))
     assert.match(await js("document.querySelector('.evidence h3').innerText"),/周线/)
+    assert.equal(await js("document.querySelectorAll('.compare').length"),0)
     await js("document.querySelector('.ticker-list a:last-child').click()")
     await until("document.querySelector('.chart-card')?.innerText.includes('暂时没有可用')")
     assert.equal(await js("document.querySelectorAll('.plot canvas,.level,.evidence').length"),0)
@@ -308,7 +345,7 @@ try{
     assert(!await js("document.querySelector('.paper-fills')!==null"))
     assert.equal(requests.filter(([,u])=>u==='/api/trades?account=paper').length,1)
   }
-  assert.deepEqual(errors,[]);assert(requests.every(([method,u])=>method==='GET' && ['/api/status','/api/autopilot','/api/overview','/api/trades','/api/equity','/api/committee','/api/committee/outcomes','/api/screen','/api/recovery/history','/api/recovery/status','/api/watchlist','/api/stock/sh600694','/api/stock/sz000001'].includes(u.split('?')[0])))
+  assert.deepEqual(errors,[]);assert(requests.every(([method,u])=>method==='GET' && ['/api/status','/api/autopilot','/api/overview','/api/trades','/api/equity','/api/committee','/api/committee/outcomes','/api/screen','/api/recovery/history','/api/recovery/status','/api/watchlist','/api/backtest/compare','/api/stock/sh600694','/api/stock/sz000001'].includes(u.split('?')[0])))
   // Resizing and reading quote chips must not add API traffic.
   const reads=mode==='before'?1:4
   for(const endpoint of ['/api/status','/api/autopilot','/api/overview'])assert.equal(requests.filter(([,u])=>u.split('?')[0]===endpoint).length,reads+(endpoint==='/api/overview'&&mode==='after'?2:0),endpoint)

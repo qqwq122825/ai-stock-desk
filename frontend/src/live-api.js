@@ -1,4 +1,5 @@
 /** Adapter for the existing authenticated Python app. */
+import {windows,readComparison} from './daily-compare.js'
 import {isSymbol,stockData,periods} from './market.js'
 import {readUsageSummary} from './usage.js'
 export const denialLabels = Object.freeze({
@@ -213,6 +214,11 @@ export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return
       const rows=list(await request('/api/equity'+q(a)+'&days='+days,s))
       if(rows.some(r=>r?.account!=null && r.account!==a)) throw new Error('资产快照账户不匹配。')
       return rows
+    },
+    async compareDaily(symbol,days,signal){
+      if(!isSymbol(symbol)||!windows.includes(days))throw new Error('股票或回测区间无效。')
+      const data=await request('/api/backtest/compare?symbol='+symbol+'&days='+days,signal)
+      return readComparison(data,symbol,days)
     },
     async usage(signal){return readUsageSummary(await request('/api/llm/usage',signal))},
     async read(page,a,s){
