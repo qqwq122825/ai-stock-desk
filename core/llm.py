@@ -198,7 +198,9 @@ def _decide_locked(trigger, focus):
     if not enabled():
         raise RuntimeError("内置大模型未启用（设置里填 llm_api_key 并打开 llm_enabled）")
     _last_call["ts"] = time.time()
-    ctx = agent.build_context()
+    timed = isinstance(trigger, str) and re.fullmatch(r"内置定时\(\d+分钟\)", trigger)
+    ctx = agent.build_context(session_recheck=True) if timed else agent.build_context()
+    extra = {"session_recheck": ctx["session_recheck"]} if timed and ctx.get("session_recheck") else {}
     user = ("【你是程序内置模型：不能运行命令，所有数据都在下面的上下文里。买入未经委员会的股票时，"
             "系统会自动为它召开内置投研委员会，通过后才执行，所以你只需在 actions 里表达买入意图。】\n"
             "大盘状态、情绪阶段、仓位上限一律以本次上下文里的 market_regime / emotion 为准，"
@@ -210,7 +212,7 @@ def _decide_locked(trigger, focus):
     try:
         text = chat([{"role": "system", "content": _prompt()}, {"role": "user", "content": user}], cfg)
         dec = parse_json(text)
-        result = agent.apply_decision(dec, agent="llm:" + cfg["llm_model"], trigger=trigger)
+        result = agent.apply_decision(dec, agent="llm:" + cfg["llm_model"], trigger=trigger, **extra)
     except Exception as exc:
         operations.failure("decision", exc)
         raise

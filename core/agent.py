@@ -117,7 +117,88 @@ def model_risk_limits(risk):
     return dict(risk, max_order_value_note=note)
 
 
-def build_context(with_ticks=True, with_intel=True):
+def _paper_session_recheck(cfg, screen, items, watch, quotes, snap, regime, emotion):
+    """上一工作日收盘通过但有效期未覆盖常规时段：在一次已有巡检中提示，不续签。"""
+    from datetime import timedelta
+    from . import close_job, committee
+    now = market.now()
+    hm = now.strftime("%H%M")
+    gate = cfg["committee"]
+    hours = gate["valid_hours"]
+    if (not ("0940" <= hm < "1130" or "1300" <= hm < "1450")
+            or not market.is_market_open(now) or now.weekday() >= 5
+            or not gate["required_for_buy"] or not gate["auto_run_builtin"]
+            or type(hours) not in (int, float) or not math.isfinite(hours) or hours <= 0
+            or not snap["ai_controlled"] or screen.get("account") != "paper"):
+        return
+    day = now.date() - timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    since = market.datetime.combine(day, market.datetime.min.time(), market.CN_TZ).timestamp()
+    if not since <= screen["ts_epoch"] < since + 86400:
+        return
+    state = close_job.read_state(day.strftime("%Y%m%d"))
+    if not state:
+        return
+    cp = state["checkpoint"]
+    part = cp.get("accounts", {}).get("paper")
+    if (not part or "paper" not in cp.get("account_order", ["paper"])
+            or part["screen"].get("account", "paper") != "paper"
+            or type(screen["screen_id"]) is not int or screen["screen_id"] <= 0
+            or part["screen"]["screen_id"] != screen["screen_id"]):
+        return
+    # 不把模型请求失败当成已经复核。只认本服务写入的决策回执，不读模型自由文本。
+    for row in db.all("SELECT results FROM decisions WHERE ts>=?", (midnight,)):
+        if db.jloads(row["results"], {}).get("session_recheck"):
+            return
+    limits = [(regime, "state")]
+    if _style_of("paper", cfg) == "momentum":
+        limits.append((emotion, "stage"))
+    for data, key in limits:
+        if (not data or not data.get(key) or data.get("risk_error") or data.get("error")
+                or type(data.get("position_cap")) not in (int, float) or not 0 < data["position_cap"] <= 1):
+            return
+    cap = min(data["position_cap"] for data, _ in limits)
+    picked = {p["symbol"] for p in part["picked"]}
+    watched = {w["symbol"] for w in watch}
+    held = {p["symbol"] for p in snap["positions"]}
+    for item in items:
+        sym = item["symbol"]
+        old = part["results"].get(sym) or {}
+        if (item["current_review"] or sym not in picked or sym not in watched or sym in held
+                or not quotes.get(sym) or type(old.get("run_id")) is not int or old["run_id"] <= 0
+                or old.get("status") != "approved" or old.get("decision") != "buy"):
+            continue
+        run = db.one("SELECT id,ts,finished_at,account,intent,mode,trigger,status,decision FROM committee_runs "
+                     "WHERE symbol=? AND COALESCE(NULLIF(account,''),'paper')=? ORDER BY id DESC LIMIT 1",
+                     (sym, "paper"))
+        if (not run or run["id"] != old["run_id"] or run["account"] != "paper"
+                or run["mode"] != "builtin" or run["trigger"] != "每日收盘自动" or run["intent"] != "open"
+                or run["status"] != "approved" or run["decision"] != "buy"
+                or not since <= part["started_at"] <= run["ts"] <= run["finished_at"] < since + 86400):
+            continue
+        end = run["finished_at"] + hours * 3600
+        if (end >= now.timestamp() or committee._has_regular_session(run["finished_at"], end)
+                or db.one("SELECT id FROM trades WHERE account=? AND symbol=? AND ts>=? LIMIT 1",
+                          ("paper", sym, run["finished_at"]))):
+            continue
+        # 只做只读预检，既不返回目标数量，也不替代实际委托的审核和风控。
+        q = quotes[sym]
+        try:
+            price = _paper_buy_terms({"symbol": sym}, q, cfg)
+            size_and_check("paper", {"action": "buy"}, dict(q, ask1=max(price, q["ask1"])),
+                           snap, cfg, watched, regime_cap=cap)
+        except OrderError:
+            continue
+        return {"symbol": sym, "account": "paper", "prior_run_id": run["id"], "authorized": False,
+                "expired_at": market.datetime.fromtimestamp(end, market.CN_TZ).isoformat(),
+                "instruction": "收盘批准未覆盖常规交易时段，现已失效。仅按当前行情和仓位独立判断，"
+                               "说明观望或买入理由；不沿用旧价格、止损或数量。不确定就观望。"
+                               "如买入必须明确 accounts=[\"paper\"] 并重新过会。"}
+
+
+def build_context(with_ticks=True, with_intel=True, *, session_recheck=False):
     from . import news
     cfg = load_config()
     now = market.now()
@@ -229,15 +310,18 @@ def build_context(with_ticks=True, with_intel=True):
             regime = screener.market_regime()
         except Exception as e:
             regime = {"error": str(e)[:100]}
+    paper_screen = None
+    cands = {}
     try:
         from . import screener
-        cands = {}
         for ac in cfg["ai"]["accounts"]:      # 每个账户自己的候选池
             lc = screener.latest_candidates(10, ac)
             if lc:
                 from . import committee
                 items = [{k: c.get(k) for k in ("rank", "symbol", "name", "industry", "score", "price", "reasons")}
                          for c in lc["candidates"]]
+                if ac == "paper":
+                    paper_screen = lc
                 cands[ac] = {"screen_time": lc["ts"], "items": items}
                 reviews = committee.candidate_reviews(ac, [c["symbol"] for c in items], cfg["committee"]["valid_hours"])
                 for item in items:
@@ -258,11 +342,25 @@ def build_context(with_ticks=True, with_intel=True):
     for r in runs:
         r["ts"] = market.datetime.fromtimestamp(r["ts"], market.CN_TZ).strftime("%m-%d %H:%M")
 
+    emotion = _emotion_brief(cfg)
+    extra = {}
+    if session_recheck and with_intel and paper_screen:
+        try:
+            hint = _paper_session_recheck(cfg, paper_screen, cands["paper"]["items"], watch, quotes,
+                                          accounts["paper"], regime, emotion)
+            if hint:
+                stock = stocks[hint["symbol"]]
+                if (stock.get("watch_note") or "").startswith("模拟盘委员会#%d通过：" % hint["prior_run_id"]):
+                    stock["watch_note"] = "历史收盘批准已过期，不可用作买入依据"
+                extra["session_recheck"] = hint
+        except Exception as exc:
+            log.warning("跳过模拟盘收盘过期提示: %s", type(exc).__name__)
     return {
+        **extra,
         "now": now.strftime("%Y-%m-%d %H:%M:%S %a"),
         "market_regime": regime,
         "trading_style": {ac: _style_of(ac, cfg) for ac in ("paper", "live")},
-        "emotion": _emotion_brief(cfg),
+        "emotion": emotion,
         "global_overnight": glob,
         "position_plans": active_plans,
         "entry_watch": _entry_watch(),
@@ -597,7 +695,7 @@ def _paper_sell_terms(act, quote, snap):
                 raise OrderError("模拟卖出：按可卖持仓比例计算不足一股")
 
 
-def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id=None):
+def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id=None, session_recheck=None):
     if isinstance(dec, str):
         from .llm import parse_json
         dec = parse_json(dec)
@@ -608,6 +706,9 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
     did = db.run("INSERT INTO decisions(ts,agent,trigger,market_view,payload,results) VALUES(?,?,?,?,?,?)",
                  (time.time(), agent, trigger, dec.get("market_view", ""), json.dumps(dec, ensure_ascii=False), "{}"))
     results = {"decision_id": did, "watchlist": [], "rules": [], "actions": []}
+
+    if session_recheck:
+        results["session_recheck"] = {k: session_recheck[k] for k in ("symbol", "prior_run_id", "account")}
 
     for w in dec.get("watchlist_add") or []:
         try:
@@ -669,6 +770,13 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                 if acct not in cfg["ai"]["accounts"]:
                     denial_source = "authorization"
                     raise OrderError("账户 %s 未授权给 AI（设置 ai.accounts）" % acct)
+                rechecking = (session_recheck and side == "buy"
+                              and market.normalize(act["symbol"]) == session_recheck["symbol"])
+                if rechecking:
+                    if (act.get("accounts") != ["paper"] or not cfg["committee"]["required_for_buy"]
+                            or not cfg["committee"]["auto_run_builtin"]):
+                        denial_source = "authorization"
+                        raise OrderError("过期复核仅限明确指定模拟盘并启用重新审议的买入")
                 if conf < cfg["risk"]["min_confidence"]:
                     denial_source = "confidence"
                     raise OrderError("置信度 %.2f 低于阈值 %.2f" % (conf, cfg["risk"]["min_confidence"]))
@@ -684,6 +792,9 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                 if side == "buy" and (cfg["committee"]["required_for_buy"] or expected_review_id is not None):
                     from . import committee, llm
                     run = committee.current_review(act["symbol"] if paper_buy else q["symbol"], acct)
+                    if rechecking and run and run["id"] <= session_recheck["prior_run_id"]:
+                        denial_source = "review"
+                        raise OrderError("过期复核不得复用旧批准")
                     if expected_review_id is not None and (not run or run["id"] != expected_review_id):
                         denial_source = "review"
                         raise OrderError("投研委员会#%d不再是当前授权，忽略旧会议回调" % expected_review_id)
