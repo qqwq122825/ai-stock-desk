@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os'
 import path from 'node:path'
 import assert from 'node:assert/strict'
 import {fileURLToPath} from 'node:url'
-const dist=fileURLToPath(new URL('../dist/',import.meta.url))
+const dist=fileURLToPath(new URL('../../web/v2/',import.meta.url))
 const index=await readFile(path.join(dist,'index.html'),'utf8')
 const who=process.env.CHROME_BIN || (process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':'chromium')
 const screenTs=Math.floor(Date.now()/1000)-120
@@ -78,8 +78,8 @@ const srv=http.createServer(async(req,res)=>{
   const send=(type,data,code=200)=>{res.writeHead(code,{'content-type':type});res.end(data)}
   if(url.pathname==='/fixture/result'){let msg='';for await(const v of req)msg+=v;send('text/plain','ok');resolveOutcome(msg);return}
   if(url.pathname==='/v2/') {send('text/html',index.replace('</body>','<script>'+probe+'</script></body>'));return}
-  if(/^\/(v2\/)?assets\/[a-zA-Z0-9_.-]+$/.test(url.pathname)){
-    const n=path.basename(url.pathname);try{send(n.endsWith('.js')?'text/javascript':'text/css',await readFile(path.join(dist,'assets',n)))}catch{send('text/plain','not found',404)};return
+  if(['/v2/v2-app.js','/v2/v2-app.css'].includes(url.pathname)){
+    const n=path.basename(url.pathname);try{send(n.endsWith('.js')?'text/javascript':'text/css',await readFile(path.join(dist,n)))}catch{send('text/plain','not found',404)};return
   }
   if(!url.pathname.startsWith('/api/')) {send('text/plain','not found',404);return}
   requests.push([req.method,req.url])

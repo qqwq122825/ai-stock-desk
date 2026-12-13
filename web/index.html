@@ -4,8 +4,21 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AI 量化决策台</title>
-<script src="/echarts.min.js"></script>
-<script>window.echarts||document.write('<script src="https://lib.baomitu.com/echarts/5.4.3/echarts.min.js"><\/script>')</script>
+<script>
+// Vue is the default; keep named tools and an explicit recovery entry on this origin.
+const toolAccount=new URLSearchParams(location.search).get('tools');
+const oldHome=['','#cockpit','#desk','#dash'].includes(location.hash);
+window.vueLanding=oldHome&&!toolAccount&&!location.search;
+if(window.vueLanding){
+  let account='paper';
+  try{if(localStorage.getItem('acct')==='live')account='live'}catch{}
+  if(location.hash==='#desk')account='live';
+  if(location.hash==='#cockpit')account='paper';
+  location.replace('/v2/#'+account+'/home');
+}
+</script>
+<script>if(!window.vueLanding)document.write('<script src="/echarts.min.js"><\/script>')</script>
+<script>window.vueLanding||window.echarts||document.write('<script src="https://lib.baomitu.com/echarts/5.4.3/echarts.min.js"><\/script>')</script>
 <style>
 :root{
   --bg:#0d1117;--panel:#151b23;--panel2:#1c2430;--line:#2a3442;--text:#e6edf3;--mute:#8b98a8;
@@ -318,12 +331,12 @@ const ST={pending_confirm:'<span class="tag wait">待确认</span>',confirmed:'<
 let charts=[],timer=null,page='',stockSym=null,stockPeriod='day';
 let viewEpoch=0,viewAbort=new AbortController(),renderingEpoch=-1;
 // ===== 两个模式 = 两套完全独立的界面（主题、菜单、首页、每个页面的内容都不同） =====
-let ACCT=(()=>{try{return localStorage.getItem('acct')==='live'?'live':'paper'}catch(e){return 'paper'}})();
+let ACCT=(()=>{const selected=new URLSearchParams(location.search).get('tools');if(['paper','live'].includes(selected))return selected;try{return localStorage.getItem('acct')==='live'?'live':'paper'}catch(e){return 'paper'}})();
 const ACCT_NAME={paper:'模拟盘',live:'实盘'};
 const MODES={
-  paper:{home:'cockpit',brand:'AI 驾驶舱',sub:'模拟盘 · 全自动驾驶',icon:'🛰',
+  paper:{home:'cockpit',brand:'AI 驾驶舱',sub:'模拟盘 · 虚拟资金',icon:'🛰',
     nav:[['cockpit','驾驶舱'],['feed','AI 动态'],['screen','今日选股'],['committee','投研委员会'],['book','持仓战绩']],
-    warp:'AI 驾驶舱',warpSub:'模拟盘 · AI 全自动 · 你只需要看'},
+    warp:'AI 驾驶舱',warpSub:'模拟盘 · 虚拟资金'},
   live:{home:'desk',brand:'实盘交易台',sub:'真实资金 · 你来拍板',icon:'◆',
     nav:[['desk','交易台'],['orders','待确认'],['feed','AI 建议'],['screen','选股参考'],['committee','委员会'],['ledger','持仓对账']],
     warp:'实盘交易台',warpSub:'真实资金 · AI 只建议 · 每一笔由你确认'}};
@@ -332,9 +345,9 @@ const TOOLS=[['watch','行情盯盘'],['rules','规则预警'],['strategies','�
 function applyMode(){
   const M=MODES[ACCT];document.body.dataset.mode=ACCT;document.body.classList.toggle('live',ACCT==='live');
   $('#bt').textContent=M.brand;$('#bs').textContent=M.sub;$('#bmark').textContent=M.icon;document.title=M.brand+' · AI 量化';
-  $('#nav').innerHTML=M.nav.map(([h,t])=>`<a href="#${h}" class="${h==page?'act':''}">${t}${h=='orders'?'<i class="badge hidden" id="nbadge"></i>':''}</a>`).join('');
+  $('#nav').innerHTML='<a href="/v2/#'+ACCT+'/home">← 工作台</a>'+M.nav.map(([h,t])=>`<a href="#${h}" class="${h==page?'act':''}">${t}${h=='orders'?'<i class="badge hidden" id="nbadge"></i>':''}</a>`).join('');
   $('#toolMenu').innerHTML=TOOLS.map(([h,t])=>`<a href="#${h}" class="${h==page?'act':''}">${t}</a>`).join('')
-    +`<a href="/v2/#${ACCT==='live'?'live':'paper'}/home">新版研究台（Vue）</a>`+'<a href="javascript:logout()">退出登录</a>';
+    +`<a href="/v2/#${ACCT==='live'?'live':'paper'}/home">返回工作台</a>`+'<a href="javascript:logout()">退出登录</a>';
   $('#toolBtn').classList.toggle('act',TOOLS.some(t=>t[0]==page));
   $('#modeSw').classList.toggle('on',ACCT=='live');
   if(window._st)paintStatus(window._st);
@@ -344,7 +357,7 @@ function setAcct(a){if(a===ACCT||$('#warp').className)return;
   w.style.setProperty('--x',(r.left+r.width/2)+'px');w.style.setProperty('--y',(r.top+r.height/2)+'px');
   w.dataset.mode=a;w.innerHTML=`<div><div class="wi">${M.icon}</div><div class="wt">${M.warp}</div><div class="ws">${M.warpSub}</div></div>`;
   w.className='in';$('#modeSw').classList.toggle('on',a=='live');
-  setTimeout(()=>{ACCT=a;CUR_RUN=null;RUN_SIG='';LIST_SIG='';try{localStorage.setItem('acct',a)}catch(e){}
+  setTimeout(()=>{ACCT=a;if(new URLSearchParams(location.search).has('tools'))history.replaceState(null,'','/?tools='+a+location.hash);CUR_RUN=null;RUN_SIG='';LIST_SIG='';try{localStorage.setItem('acct',a)}catch(e){}
     if(location.hash.slice(1)===M.home)route();else location.hash=M.home;
     setTimeout(()=>{w.className='out';setTimeout(()=>w.className='',520)},250)},700);
 }
@@ -385,7 +398,7 @@ function planBar(p){const st=p.stop_loss,tg=p.target,en=p.entry_price;if(!st||!t
   return `<div class="pbar" title="白线=现价"><div class="pfill" style="width:${pos(px)}%"></div><i class="pe" style="left:${pos(en)}%"></i><i class="pn" style="left:${pos(px)}%"></i>
    <span class="l">止损 ${f2(st,2)}</span><span class="m" style="left:${pos(en)}%">成本 ${f2(en,2)}</span><span class="rr">目标 ${f2(tg,2)}</span></div>`}
 function posCards(s,plans,acct){
-  if(!s.positions.length)return `<div class="empty">${acct=='paper'?'空仓中 · AI 在等委员会通过的好机会':'实盘空仓 · 在「持仓对账」里录入你券商里的持仓'}</div>`;
+  if(!s.positions.length)return `<div class="empty">${acct=='paper'?'当前空仓 · 可查看选股和审核记录':'实盘空仓 · 在「持仓对账」里录入你券商里的持仓'}</div>`;
   return s.positions.map(p=>{const pl=plans.find(x=>x.symbol==p.symbol)||{};
    return `<div class="pos"><div class="row"><b class="pn2" onclick="openStock('${p.symbol}')">${esc(p.name)}</b><small class="mute">${p.symbol} · ${p.shares}股 · 成本 ${f2(p.avg_cost,3)} · 现价 ${f2(p.price,3)}</small>
      <span class="r big2 ${pc(p.pnl)}">${sg(p.pnl_pct)}%</span></div>
@@ -413,15 +426,15 @@ async function pageCockpit(first){
   }
   const iv=(ap.steps[1]||{}).when||'';
   const st=!on?['paused','已暂停','AI 不自动交易']:!ap.llm_enabled?['paused','未接模型','设置里开启内置大模型']
-    :ap.market_open?['live','巡检中',iv.replace('交易时段','')]:['idle','待命',ap.phase_note||'等待监控更新'];
+    :iv==='未开启定时'?['paused','未定时','定时巡检未开启']:ap.market_open?['live','巡检中',iv.replace('交易时段','')]:['idle','待命',ap.phase_note||'等待监控更新'];
   $('#orb').className='orb '+st[0];$('#orbT').textContent=st[1];$('#orbS').textContent=st[2];
   $('#hnums').innerHTML=`<small>模拟盘总资产 · 虚拟资金</small><div class="mega">${money(s.equity)}</div>
     <div class="row" style="gap:20px"><span>累计 <b class="num ${pc(s.total_pnl)}">${sg(s.total_pnl)} (${sg(s.total_pnl_pct)}%)</b></span><span>今日 <b class="num ${pc(s.day_pnl)}">${sg(s.day_pnl)} (${sg(s.day_pnl_pct)}%)</b></span></div>
     <div class="row mute" style="gap:18px;font-size:12px;margin-top:4px"><span>可用 ${money(s.cash)}</span><span>持仓 ${money(s.market_value)}</span><span>${s.positions.length} 只股票</span></div>`;
   $('#hside').innerHTML=`<div class="stat"><b>${t.decisions}</b><small>今日 AI 巡检</small></div><div class="stat"><b>${t.committee}<em>/${t.approved}</em></b><small>委员会 / 通过</small></div>
     <div class="stat"><b>${t.trades_paper}</b><small>今日成交</small></div>
-    <span class="tag ${on?'ok':'wait'}">${on?'自动驾驶 · 开':'自动驾驶 · 已暂停'}</span>`;
-  $('#pipe').innerHTML=`<h3>⚙ 每天自动运行的流程 <span class="mute r">全部自动，你不用点任何按钮</span></h3>
+    <span class="tag ${on?'ok':'wait'}">${on?'模拟盘已授权':'自动驾驶 · 已暂停'}</span>`;
+  $('#pipe').innerHTML=`<h3>⚙ 每天自动运行的流程 <span class="mute r">以各环节实际状态为准</span></h3>
     <div class="flow">${ap.steps.map((x,i)=>`<div class="node ${x.state}"><div class="nd">${x.state=='done'?'✓':i+1}</div><b>${esc(x.name)}</b><small>${esc(x.when)}</small><div class="st">${STEP_ST[x.state]}</div><small>${esc(x.note)}</small></div>`).join('')}</div>`;
   $('#ckfeed').innerHTML=tl.slice(0,8).map(feedRow).join('')||'<div class="empty" style="display:block">还没有动态 · 交易日 9:00 后 AI 开始工作</div>';
   $('#ckpos').innerHTML=posCards(s,pl.active.filter(p=>p.account=='paper'),'paper');
@@ -1189,7 +1202,7 @@ function route(){
   a.classList.remove('enter');void a.offsetWidth;a.classList.add('enter');
   render(true).then(()=>{if(epoch===viewEpoch&&page=='watch'&&stockSym)openStock(stockSym)});
   const iv=PAGES[page][1];if(iv)timer=setInterval(()=>{if(epoch===viewEpoch&&!document.hidden&&!document.activeElement.matches('input,textarea,select'))render(false)},iv)}
-window.addEventListener('hashchange',route);route();status();setInterval(status,5000);
+if(!window.vueLanding){window.addEventListener('hashchange',route);route();status();setInterval(status,5000);}
 </script>
 </body>
 </html>

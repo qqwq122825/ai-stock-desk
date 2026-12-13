@@ -1,4 +1,4 @@
-/** Adapter for the existing authenticated Python app. The demo has a different API. */
+/** Adapter for the existing authenticated Python app. */
 import {readUsageSummary} from './usage.js'
 const active = new Set(['running', 'external'])
 export const isActive = r => active.has(r?.status)
@@ -42,7 +42,7 @@ export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return
       const res=await fetchFn(path,{method:body?'POST':'GET',credentials:'same-origin',cache:'no-store',headers,signal:control.signal,...(body?{body:JSON.stringify(body)}:{})})
       const data=await res.json().catch(()=>null)
       if(!res.ok){
-        if(res.status===401) throw new Error(data?.login?'登录已过期，请重新登录。':'接口认证失败，请在原版确认 API 访问配置。')
+        if(res.status===401) throw new Error(data?.login?'登录已过期，请重新登录。':'接口认证失败，请确认 API 访问配置。')
         if(res.status===403) throw new Error('没有访问权限。')
         if(res.status===429) throw new Error('请求过于频繁，请稍后再试。')
         throw new Error('服务器未完成请求（HTTP '+res.status+'）。')
@@ -77,6 +77,12 @@ export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return
   }
   return {
     reviews,
+    async equity(a,days,s){
+      if(![7,30,60].includes(days)) throw new Error('无效区间')
+      const rows=list(await request('/api/equity'+q(a)+'&days='+days,s))
+      if(rows.some(r=>r?.account!=null && r.account!==a)) throw new Error('资产快照账户不匹配。')
+      return rows
+    },
     async usage(signal){return readUsageSummary(await request('/api/llm/usage',signal))},
     async read(page,a,s){
       checkAccount(a)

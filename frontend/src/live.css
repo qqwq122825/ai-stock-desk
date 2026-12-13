@@ -1,10 +1,9 @@
-/* The sample app also imports this bundle. All rules belong to the live desk only. */
 html.cockpit-document {background:#070d1c; color-scheme:dark}
 .live-shell {
-  --desk-bg: #050a18;
-  --desk-panel: #0d1730;
-  --desk-field: #111f3a;
-  --desk-edge: #21345b;
+  --desk-bg: #09121f;
+  --desk-panel: #101e30;
+  --desk-field: #192e45;
+  --desk-edge: #243951;
   --desk-faint: #192a4a;
   --desk-text: #e2ecff;
   --desk-muted: #9aabc9;
@@ -14,11 +13,7 @@ html.cockpit-document {background:#070d1c; color-scheme:dark}
   min-height: 100vh; min-height: 100dvh; color: var(--desk-text); color-scheme: dark;
   font-family: system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
   line-height: 1.5;
-  background:
-    radial-gradient(ellipse 70% 42rem at 5% 8%,#14718a29,transparent 72%),
-    radial-gradient(ellipse 58% 36rem at 95% -8%,#373eb532,transparent 78%),
-    linear-gradient(#24b6d409 1px,transparent 1px) 0 0/44px 44px,
-    linear-gradient(90deg,#24b6d409 1px,transparent 1px) 0 0/44px 44px,var(--desk-bg);
+  background:var(--desk-bg);
 }
 .live-shell[data-surface="live"] {
   --desk-accent: #ffc76d; --desk-halo: #ecaa42; --desk-ink: #35230b;
@@ -173,4 +168,28 @@ html.cockpit-document {background:#070d1c; color-scheme:dark}
   .live-shell[data-page=screen] .live-table .small-cut::before {content:"得分 "; color:var(--desk-muted); font-size:11px}
   .live-shell[data-page=reviews] .live-table .small-cut {max-width:7.5em; white-space:normal}
   .live-shell .live-table tr.subrow,.live-shell .live-table .subrow td {display:block}
+}
+.tools{position:relative;z-index:10}
+.tools summary{cursor:pointer;list-style:none}
+.tools summary::-webkit-details-marker{display:none}
+.tool-list{position:absolute;top:calc(100% + 8px);right:0;width:185px;max-height:62vh;overflow:auto;padding:6px;border:1px solid var(--desk-edge);border-radius:12px;background:var(--desk-panel);box-shadow:0 14px 46px #0007}
+.tool-list a,.tool-list button{display:block;width:100%;color:var(--desk-text);padding:9px 12px;text-align:left;font:inherit;font-size:14px;border:none;background:none;text-decoration:none}
+.tool-list :is(a,button):hover{background:var(--desk-field)}
+.live-shell .desk-mark{background:var(--desk-accent);box-shadow:none}
+.live-shell .ops{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
+.live-shell .ops li{flex-wrap:wrap;align-content:start}
+.live-shell .ops li div{flex-basis:100%;overflow-wrap:anywhere}
+@media(max-width:960px){.live-shell .ops{grid-template-columns:1fr 1fr}}
+@media(max-width:860px){
+  .live-shell .desk-bar{grid-template-columns:minmax(0,1fr) auto;gap:5px}
+  .live-shell .desk-controls{grid-area:1/2;justify-self:end}
+  .live-shell .live-nav{grid-area:2/1/3/3;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}
+  .live-shell .live-nav a{flex-shrink:0}
+}
+@media(max-width:540px){
+  .live-shell .desk-brand b{font-size:14px;letter-spacing:.02em}
+  .live-shell .desk-brand small{letter-spacing:0}
+  .live-shell .desk-mark,.live-shell .account-icon{display:none}
+  .live-shell .desk-controls .account-switch a,.live-shell .desk-tool{font-size:12px;padding:5px 8px}
+  .live-shell .desk-controls{gap:5px}
 }

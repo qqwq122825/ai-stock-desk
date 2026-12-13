@@ -1,0 +1,10 @@
+# Vue 量化工作台
+
+生产源码只在此目录维护。先在这里执行 `npm ci`、`npm test`、`npm run build`。打包直接写入项目 `web/v2/` 的固定文件，沿用服务端登录和同源接口。开发环境需要 Node 20.19+ 或 22.12+；部署不需要 Node、独立样例服务或 MySQL 样例库。
+
+- 普通入口 /、/#cockpit、/#desk 转向 Vue；按账户切换时销毁旧组件、取消未完成的读取。直接访问 /v2/#paper/home 或 /v2/#live/home。实盘确认仍在单独的人工操作页面。
+- /api/overview、/api/status、/api/autopilot 的首页快照在页面可见时每 30 秒读取；独立曲线通过 /api/equity 读取，按 7/30/60 个自然日切换，5 分钟刷新。横轴按快照顺序，不插补。区间收益＝末值/首值−1，回撤＝当前值/此前含当前最高值−1；不是排除出入金的策略收益。缺记录或快照无效不计零。
+- 今日选股、委员会、持仓和模型用量沿用各自接口。打开首页不下单、不启动监控、不调用模型。模拟盘失败会议的手动重试仍需确认费用。
+- 工具菜单使用 /?tools=paper#watch 等显式账户链接。历史工具入口及应急首页 /?tools=paper#cockpit 由 web/index.html 提供。订单确认走 /?tools=live#orders。不要在登录链接或打包文件中写凭据。
+
+验收：根目录运行 `python3 -m unittest discover tests`，此目录运行 `node tests/browser-smoke.mjs` 和 `node tests/cockpit-visual.mjs`（Chrome，隔离样例）。发布前确认服务器已支持 /v2/ 和相应 Python 接口；同时备份 web/index.html 与 web/v2/，先发布 v2 再切换入口。回退需一起还原。不得用本地数据库或配置覆盖服务器。

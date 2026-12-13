@@ -43,7 +43,7 @@ function queuedForBatch(symbol){
 const keptCount=computed(()=>filterFailed.value?shown.value.filter(r=>bucket(r.symbol)!=='error').length:0)
 const originalRank=computed(()=>new Map(rows.value.map((r,i)=>[r.symbol,r.rank ?? i+1])))
 const detailRow=computed(()=>all.value.find(r=>r.id===historyId.value && r.symbol===expanded.value) || latest.value.get(expanded.value))
-const title={home:'服务器自动流程',screen:'AI 候选池',reviews:'最近的审核',holdings:'持仓与成交'}
+const title={home:'运行流程',screen:'AI 候选池',reviews:'最近的审核',holdings:'持仓与成交'}
 const states={done:'已完成',run:'运行中',off:'未运行',wait:'待命',retry:'等待恢复',error:'出错'}
 const money=v=>v==null || !Number.isFinite(Number(v))?'—':Number(v).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2})
 function toggle(symbol){expanded.value=expanded.value===symbol?'':symbol;historyId.value=null}
@@ -82,8 +82,9 @@ onMounted(()=>{
   refresh()
   stopRead=startReadRecovery({refresh,eligible:()=>!loading.value && !feesPending.value.size && (!!error.value || reviewPage.value)})
   timer=setInterval(()=>{
+    if(!document.hidden && props.page==='home' && !error.value && !loading.value) refresh()
     if(!document.hidden && reviewPage.value && !error.value && !feesPending.value.size && [...latest.value.values()].some(isActive)) refreshReviews()
-  },5000)
+  },props.page==='home'?30000:5000)
 })
 onBeforeUnmount(()=>{alive=false;stopRead?.();clearInterval(timer);cancel();postAbort.abort()})
 </script>

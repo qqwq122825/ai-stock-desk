@@ -1,27 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {candidates,review} from '../src/read.js'
 import {createReadResource} from '../src/resource.js'
 
 const deferred=()=>{let ok,fail;const promise=new Promise((a,b)=>{ok=a;fail=b});return {promise,ok,fail}}
-test('只向同源接口发 GET，且 SKU/会议不能污染 URL',async t=>{
-  const calls=[]
-  t.mock.method(globalThis,'fetch',async (url,opt)=>{
-    calls.push({url,opt})
-    return {ok:true,json:async()=>url.endsWith('candidates')?{as_of:null,items:[]}:{id:6,symbol:'sh000001',status:'error'}}
-  })
-  await candidates(new AbortController().signal)
-  await review(6,new AbortController().signal)
-  await assert.rejects(review('6?account=live'),/编号/)
-  assert.deepEqual(calls.map(c=>[c.url,c.opt.method]),[['/api/v1/candidates','GET'],['/api/v1/reviews/6','GET']])
-})
-test('拒绝错误返回、错会议及失配的候选数据',async t=>{
-  const f=t.mock.method(globalThis,'fetch',async()=>({ok:false,status:503}))
-  await assert.rejects(candidates(),/503/)
-  f.mock.mockImplementation(async()=>({ok:true,json:async()=>({id:82})}))
-  await assert.rejects(review(83),/不一致/)
-  await assert.rejects(candidates(),/格式/)
-})
 test('迟到的上次请求不能覆盖新列表',async()=>{
   const state=createReadResource(),old=deferred(),fresh=deferred()
   let firstSignal

@@ -9,14 +9,14 @@ import {readFile,writeFile,mkdir,mkdtemp,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
-const [dir=fileURLToPath(new URL('../../../web/v2/',import.meta.url)),output,mode='after']=process.argv.slice(2)
+const [dir=fileURLToPath(new URL('../../web/v2/',import.meta.url)),output,mode='after']=process.argv.slice(2)
 assert(['before','after'].includes(mode))
 const dest=output || await mkdtemp(path.join(tmpdir(),'cockpit-visual-results-'))
 await mkdir(dest,{recursive:true})
 const bin=process.env.CHROME_BIN || (process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':'chromium')
 const mime={'index.html':'text/html','v2-app.js':'text/javascript','v2-app.css':'text/css'}
 const assets=new Map(await Promise.all(Object.keys(mime).map(async n=>[n,await readFile(path.join(dir,n))])))
-const paper={account:'paper',equity:102345.67,cash:92345.67,market_value:10000,positions:[{name:'演示持仓'}],today_trades:0,total_pnl:2345.67,total_pnl_pct:2.35,day_pnl:-56.50,day_pnl_pct:-0.06}
+const paper={account:'paper',equity:102345.67,cash:92345.67,market_value:10000,positions:[{name:'演示持仓',symbol:'FIX',shares:500,pnl:115.26,pnl_pct:1.17}],today_trades:0,total_pnl:2345.67,total_pnl_pct:2.35,day_pnl:-56.50,day_pnl_pct:-0.06}
 const live={account:'live',equity:6543.21,cash:6543.21,market_value:0,positions:[],today_trades:0,total_pnl:0,total_pnl_pct:0,day_pnl:null,day_pnl_pct:null}
 const quotes=[['样例指数甲',3421.19,1.13],['样例指数乙',8765.43,-1.82],['样例指数丙',2345.61,0],['样例指数丁',4321.54,null]].map(([name,price,pct],i)=>({symbol:'FIX'+i,name,price,pct}))
 const steps=[['盘前简报','09:00'],['AI 巡检决策','交易时段每 10 分钟'],['盯盘 · 止损止盈','交易时段每 3 秒'],['收盘选股 + 委员会','15:05']].map(([name,when])=>({name,when,state:'wait',note:'等待交易时段'}))
@@ -32,9 +32,10 @@ const srv=http.createServer((req,res)=>{
   requests.push([req.method,req.url]);const a=url.searchParams.get('account')
   let data
   if(req.method!=='GET'){res.writeHead(405);res.end();return}
-  if(url.pathname==='/api/status')data={now:'2026-12-01 08:45:00',session:'盘前',started_at:1780000000,monitor:scenario==='offline'?'未运行':'运行中'}
+  if(url.pathname==='/api/status')data={now:'2026-12-01 08:45:00',session:'盘前',last_loop:Date.parse('2026-12-01T08:45:00+08:00')/1000,started_at:1780000000,monitor:scenario==='offline'?'未运行':'运行中'}
   else if(url.pathname==='/api/autopilot'&&['live','paper'].includes(a))data={ai_accounts:['paper'],llm_enabled:true,market_open:false,trading_day:true,phase_note:'9:30 开盘后开始',today:{committee:0,approved:0,decisions:0},steps}
   else if(url.pathname==='/api/overview')data={accounts:{paper,live},indexes:scenario==='data'?quotes:[]}
+  else if(url.pathname==='/api/equity')data=a==='paper'?[100000,99800,100200,100150,100600,100450,101200,101400,101290,101750,101680,101090,100150,100415,100714,100200,101000,100900,101200,101450,101300,101610,102020,102400,102345.67].map((equity,i)=>({ts:Date.parse('2026-11-30T15:00:00+08:00')/1000-(24-i)*1800,equity})):[]
   else if(url.pathname==='/api/screen')data={latest:{account:a,ts:'12-01 15:08',candidates:stocks}}
   else if(url.pathname==='/api/committee')data=reviewRows
   else if(url.pathname==='/api/recovery/status')data={account:a,state:'outside_window',day:'20261201',label:'当日自动恢复窗口已结束',next_check_at:null,interval_sec:600,pending_symbols:[],monitor_running:true}
@@ -84,27 +85,34 @@ try{
     const result=await js(`(()=>{
       const t=s=>document.querySelector(s)?.textContent.trim(), up=document.querySelector('.ck-quote .ck-up'),down=document.querySelector('.ck-quote .ck-down')
       const color=el=>(getComputedStyle(el).color.match(/\\d+/g)||[]).map(Number)
-      return {orb:t('.ck-orb-label b'),badge:t('.ck-flag'),eq:t('.ck-equity'),pnl:t('.ck-pnl'),up:color(up),down:color(down),
-        zero:document.querySelector('.ck-market-copy').innerText.includes('0.00%'),unknown:document.querySelector('.ck-market-copy').innerText.includes('—'),
+      return {badge:t('.ck-flag'),eq:t('.ck-equity'),pnl:t('.ck-pnl'),up:color(up),down:color(down),
+        zero:document.querySelector('.indices').innerText.includes('0.00%'),unknown:document.querySelector('.indices').innerText.includes('—'),
         animated:document.querySelector('.ck-flight').getAnimations({subtree:true}).length}
     })()`)
-    assert.equal(result.orb,'待命');assert.match(result.badge,/自动驾驶.*开/);assert.equal(result.eq,'102,345.67')
+    assert.equal(result.badge,'9:30 开盘后开始');await until("document.body.innerText.includes('-1.57%')")
+    assert(await js("document.body.innerText.includes('+2.35%')"))
+    assert.equal(result.eq,'102,345.67')
     assert.match(result.pnl,/\+2,345.67/);assert.match(result.pnl,/-56.50/);assert(result.up[0]>result.up[1]&&result.down[1]>result.down[0],'A-share colours');assert(result.zero && result.unknown,'quote null ≠ 0');assert.equal(result.animated,0,'reduced motion')
   }
   await layout(390,844);await bounds();await snap('mobile-paper')
   if(mode==='after'){
-    await layout(802,820);await bounds();const stack=await js("document.querySelector('.ck-assets').getBoundingClientRect().top>=document.querySelector('.ck-orb').getBoundingClientRect().bottom");assert(stack,'tablet cockpit should stack');await snap('tablet-paper')
+    await layout(802,820);await bounds();assert(await js("document.querySelector('.activity').getBoundingClientRect().top>=document.querySelector('.equity-panel').getBoundingClientRect().bottom"));await snap('tablet-paper')
+    await js("document.querySelector('.equity-panel .switches button').click()")
+    await until("document.querySelector('.equity-panel .switches button')?.getAttribute('aria-pressed')==='true' && document.querySelector('.equity-panel svg')")
+    assert(requests.some(([,u])=>u==='/api/equity?account=paper&days=7'))
+    await js("document.querySelector('.equity-panel .row:nth-of-type(3) button:last-child').click()")
+    await until("document.querySelector('.equity-panel .row:nth-of-type(3) button:last-child')?.getAttribute('aria-pressed')==='true'")
     await layout(390,844);scenario='empty'
     await js("document.querySelector('a[href=\"#live/home\"]').click()")
     await until("document.querySelector('.ck-equity')?.textContent==='6,543.21'");await bounds()
     const text=await js('document.body.innerText')
     assert.match(text,/暂无可用指数行情/);assert.match(text,/只读/);assert(!text.includes('102,345.67'));assert.match(await js("document.querySelector('.ck-pnl').innerText"),/0\.00/);assert.match(await js("document.querySelector('.ck-pnl').innerText"),/—/);assert.equal(await js("document.querySelectorAll('.ck-quote').length"),0)
     await snap('mobile-live');scenario='offline'
-    await js("document.querySelector('a[href=\"#paper/home\"]').click()");await until("document.querySelector('.ck-orb-label b')?.textContent==='未启动'")
+    await js("document.querySelector('a[href=\"#paper/home\"]').click()");await until("document.querySelector('.ck-flag')?.textContent==='监控未启动'")
     assert(!await js("document.querySelector('.ck-flag').textContent.includes('自动驾驶 · 开')"))
     scenario='data';await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'no-preference'}]});await call('Page.reload')
-    await until("document.querySelector('.ck-pause')");assert(await js("getComputedStyle(document.querySelector('.ck-moving')).animationName!=='none'"))
-    await js("document.querySelector('.ck-pause').click()");await until("getComputedStyle(document.querySelector('.ck-moving')).animationPlayState==='paused'")
+    await until("document.querySelector('.indices')")
+    assert.equal(await js("document.querySelectorAll('.ck-quote').length"),4)
   }
   if(mode==='after'){
     await layout(1440,900);await js("document.querySelector('a[href=\"#paper/screen\"]').click()")
@@ -116,8 +124,8 @@ try{
     assert.deepEqual(shown,['2','3']);assert(!await js("document.querySelector('.rv-status').innerText.includes('计划检查')"))
     await bounds();await snap('candidates-failures-mobile')
   }
-  assert.deepEqual(errors,[]);assert(requests.every(([method,u])=>method==='GET' && ['/api/status','/api/autopilot','/api/overview','/api/committee','/api/screen','/api/recovery/status'].includes(u.split('?')[0])))
-  // Resizing, pausing the ticker and reading quote chips must not add API traffic.
+  assert.deepEqual(errors,[]);assert(requests.every(([method,u])=>method==='GET' && ['/api/status','/api/autopilot','/api/overview','/api/equity','/api/committee','/api/screen','/api/recovery/status'].includes(u.split('?')[0])))
+  // Resizing and reading quote chips must not add API traffic.
   const reads=mode==='before'?1:4
   for(const endpoint of ['/api/status','/api/autopilot','/api/overview'])assert.equal(requests.filter(([,u])=>u.split('?')[0]===endpoint).length,reads,endpoint)
   const summary={mode, fixtureOnly:true, viewports:['1440x900','390x844',...(mode==='after'?['802x820']:[])],requests,errors,writes:0}
