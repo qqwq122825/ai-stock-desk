@@ -76,9 +76,27 @@ export function pendingDetails(row,reviews,account) {
   })
 }
 
+const referralStates=['approved','wait','pass','noted','error','legacy_error','active','unknown']
+export function referralSummary(data,account){
+  const n=v=>Number.isSafeInteger(v)&&v>=0
+  if(!data || data.account!==account || !n(data.scanned) || data.scanned>600 ||
+    typeof data.partial!=='boolean' || !n(data.receipts) || !n(data.unmatched) ||
+    (!data.scanned && data.receipts) || !Array.isArray(data.items) || data.items.length>600) return null
+  const ids=new Set(), counts=Object.fromEntries(referralStates.map(k=>[k,0]))
+  let total=data.unmatched
+  for(const r of data.items){
+    if(!validId(r?.id)||ids.has(r.id)||!validId(r.count)||!referralStates.includes(r.state)) return null
+    ids.add(r.id)
+    counts[r.state]++
+    total+=r.count
+  }
+  if(total!==data.receipts) return null
+  return {...data,counts,denied:counts.pass+counts.noted,failed:counts.error+counts.legacy_error}
+}
 export function reviewState(r) {
   if (!r) return ''
   if (r.status === 'error' || isActive(r)) return r.status
+  if (r.final_error===true || r.final?.error===true) return 'error'
   return r.watch?.status === 'active' || r.decision === 'wait' ? 'wait' : r.status
 }
 export const canRetry = (account, r) => account === 'paper' && accountOf(r) === 'paper' &&

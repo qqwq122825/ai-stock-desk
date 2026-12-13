@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {pendingDetails,linkBatchApprovals,createLiveApi,createRetryGate,explainFailure,reviewState,canRetry,mergedReviews,newestBySymbol} from '../src/live-api.js'
+import {referralSummary,pendingDetails,linkBatchApprovals,createLiveApi,createRetryGate,explainFailure,reviewState,canRetry,mergedReviews,newestBySymbol} from '../src/live-api.js'
 const reply=(val,status=200)=>({ok:status>=200 && status<300,status,json:async()=>val})
 const fixture=(respond,token='')=>{
   const calls=[]
@@ -155,4 +155,20 @@ test('被拒来源仅接受固定分类、正整数和与被拒条数相符的�
   for(const parts of [null,[],{risk:1},{risk:3,review:0},{entry:1.5,execution:1.5},{other:3},{constructor:3}]){
     trace.denial_sources=parts;await assert.rejects(api.outcomes('paper'),/不完整/)
   }
+})
+
+test('转审会议只统计同账户、唯一编号，历史终审报错不当作投资否决或可收费重试',()=>{
+  const items=['legacy_error','error','approved','wait','noted','pass'].map((state,i)=>({id:i+1,state,count:i+1}))
+  const data={items,account:'paper',scanned:123,partial:false,receipts:22,unmatched:1}
+  const r=referralSummary(data,'paper')
+  assert.deepEqual([r.denied,r.failed,r.counts.approved,r.counts.wait],[2,2,1,1])
+  for(const changed of [{account:'live'},{unmatched:0},{partial:0},{scanned:601},{items:null},
+    {items:[{id:1,count:21,state:'toString'}]},{items:[null]},
+    {items:[{id:1,count:20,state:'wait'},items[0]]}]){
+    assert.equal(referralSummary({...data,...changed},'paper'),null)
+  }
+  const old={...fail,status:'rejected',decision:'pass',final_error:true}
+  assert.equal(reviewState(old),'error')
+  assert.equal(reviewState({...old,final_error:undefined,final:{error:true}}),'error')
+  assert.equal(canRetry('paper',old),false)
 })

@@ -850,6 +850,78 @@ def _approval_trace(account, rows, now):
             trace["incomplete"] += int(incomplete)
 
 
+def final_failed(final):
+    """历史模型失败曾保存为 rejected/pass。只认明确的布尔错误标记。"""
+    return isinstance(final, dict) and final.get("error") is True
+
+
+def _referral_state(row):
+    status, choice = row["status"], row["decision"]
+    if status == "error":
+        return "error"
+    if status in ("running", "external"):
+        return "active"
+    final = db.jloads(row["final"], None)
+    if final_failed(final):
+        return "legacy_error"
+    if (not isinstance(final, dict) or final.get("error") not in (None, False)
+            or choice != final.get("decision") or not row["finished_at"]):
+        return "unknown"
+    if status == "approved" and choice in ("buy", "add"):
+        return "approved"
+    if status == "rejected" and choice == "wait":
+        return "wait"
+    if status == "rejected" and choice == "pass":
+        notes = final.get("gate_notes")
+        if isinstance(notes, list) and any(isinstance(n, str) and n.strip() for n in notes):
+            return "noted"
+        return "pass"
+    return "unknown"
+
+
+def _referral_history(account):
+    """从决策转审回执只读关联原会议，不能按当前同股最新会议替换。"""
+    batch = db.all("SELECT results FROM decisions ORDER BY id DESC LIMIT 600")
+    counts = {}
+    total = 0
+    partial = False
+    for row in batch:
+        data = db.jloads(row["results"], None)
+        receipts = data.get("actions") if isinstance(data, dict) else None
+        if not isinstance(receipts, list):
+            partial = True
+            continue
+        for a in receipts:
+            if not isinstance(a, dict):
+                partial = True
+                continue
+            if a.get("account") != account or a.get("action") != "buy" or a.get("status") != "committee_running":
+                continue
+            total += 1
+            rid, sym = a.get("committee_run"), a.get("symbol")
+            if type(rid) is not int or not 0 < rid <= 9007199254740991 or not isinstance(sym, str):
+                continue
+            try:
+                key = rid, market.normalize(sym)
+            except ValueError:
+                continue
+            counts[key] = counts.get(key, 0) + 1
+    items = []
+    ids = sorted({rid for rid, _ in counts}, reverse=True)
+    if len(ids) > 600:
+        return None  # 异常规模时不以截断数据冒充全量
+    if ids:
+        rows = db.all("SELECT id,symbol,status,decision,final,finished_at FROM committee_runs "
+                      "WHERE COALESCE(NULLIF(account,''),'paper')=? AND id IN (%s) ORDER BY id DESC"
+                      % ",".join("?" for _ in ids), (account, *ids))
+        for row in rows:
+            n = counts.get((row["id"], row["symbol"]))
+            if n:
+                items.append(dict(id=row["id"], count=n, state=_referral_state(row)))
+    return dict(account=account, scanned=len(batch), partial=partial, receipts=total,
+                unmatched=total-sum(x["count"] for x in items), items=items)
+
+
 def approval_outcomes(account):
     """最近 20 次批准的只读复盘，不开会、不查实时行情、不授予或续期交易权限。"""
     if account not in ("paper", "live"):
@@ -882,7 +954,13 @@ def approval_outcomes(account):
         _approval_trace(account, rows, now)
         for row in rows.values():
             del row["_pnl"], row["_fees"]
-    return {"account": account, "hours": hours, "items": list(rows.values()), "as_of": now}
+    try:
+        referrals = _referral_history(account)
+    except Exception as exc:
+        log.warning("转审回执暂不可用: %s", type(exc).__name__)
+        referrals = None
+    return {"account": account, "hours": hours, "items": list(rows.values()), "as_of": now,
+            "referrals": referrals}
 
 
 def stats(horizon_days=10):
@@ -890,11 +968,14 @@ def stats(horizon_days=10):
     if type(horizon_days) is not int or not 1 <= horizon_days < 250:
         raise ValueError("评估周期须为 1 至 249 个交易日")
     now = market.now()
-    runs = db.all("SELECT id,symbol,finished_at FROM committee_runs WHERE status IN ('approved','rejected')")
+    runs = db.all("SELECT id,symbol,finished_at,final FROM committee_runs WHERE status IN ('approved','rejected')")
     perf, kcache = {}, {}
     skipped = {"unfinished": 0, "immature": 0, "missing_price": 0}
     evaluated = 0
     for r in runs:
+        if final_failed(db.jloads(r["final"], None)):
+            skipped["final_error"] = skipped.get("final_error", 0) + 1
+            continue
         if not r["finished_at"]:
             skipped["unfinished"] += 1
             continue

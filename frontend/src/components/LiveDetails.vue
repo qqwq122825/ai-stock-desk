@@ -20,7 +20,8 @@ onBeforeUnmount(()=>{clearInterval(timer);cancel()})
     <template v-if="value">
       <p v-if="value.status==='error'" class="fault">{{explainFailure(value.error)}}</p>
       <p v-if="value.progress">{{value.progress.stage}} · {{value.progress.stale?'上次进度可能已中断':'第 '+value.progress.step+'/'+value.progress.total+' 步'}}</p>
-      <p v-if="value.final?.decision"><b>最终意见：</b>{{value.final.decision}} · {{value.final.thesis || value.final.summary || '暂无说明'}}</p>
+      <p v-if="value.final?.error===true" class="fault">终审出错，未形成有效意见，不按投资否决统计。</p>
+      <p v-else-if="value.final?.decision"><b>最终意见：</b>{{value.final.decision}} · {{value.final.thesis || value.final.summary || '暂无说明'}}</p>
       <p v-if="value.watch?.entry!=null">观察价：{{value.watch.entry}}</p>
       <ul v-if="value.opinions?.length" class="opinions"><li v-for="(o,i) in value.opinions" :key="o.id || i"><b>{{roles[o.role] || o.role}}</b> · {{o.stance || '未表态'}} <small v-if="o.round>1">第 {{o.round}} 轮</small><div>{{o.summary || '尚无摘要'}}</div></li></ul>
       <p v-else>还没有成员意见。</p>

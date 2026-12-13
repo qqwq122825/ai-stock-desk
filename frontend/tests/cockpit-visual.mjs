@@ -55,7 +55,10 @@ const srv=http.createServer((req,res)=>{
     })
     data={account:a,totals,items,usage:'read',skipped:0}
   }
-  else if(url.pathname==='/api/committee/outcomes')data={account:a,hours:30,items:a==='live'?[]:[
+  else if(url.pathname==='/api/committee/outcomes')data={account:a,hours:30,
+    referrals:{account:a,scanned:557,partial:false,receipts:a==='live'?0:18,unmatched:0,items:a==='live'?[]:
+      ['approved','wait','wait','error','legacy_error','legacy_error','noted',...Array(8).fill('pass')]
+      .map((state,i)=>({id:100+i,count:i<3?2:1,state}))},items:a==='live'?[]:[
       {id:21,symbol:'sh600001',name:'未成交样本',finished_at:1796975100,end_at:1797083100,window:'expired',has_session:false,buys:0,outcome:'unlinked'},
       {id:17,symbol:'FIX-C',name:'观望样本',finished_at:1795400000,end_at:1795508000,window:'expired',has_session:true,buys:0,outcome:'unlinked',
         trace:{decisions:23,holds:0,unscoped_holds:1,last_hold:384,requests:0,denied:0,reviewing:0,incomplete:0}},
@@ -162,6 +165,13 @@ try{
     const trace=await js("document.querySelector('.follow .trace')?.innerText")
     assert.match(trace,/全系统 23 条决策.*观望 1 次.*#384.*1 次未指定账户.*未见本账户对该股发起买入/)
     assert.match(await js("document.querySelector('.follow').innerText"),/被拒 4 条（审核门槛 1、超过入场价上限 1、风控或定仓 1、来源未记录或不明 1）/)
+    const funnel=await js("document.querySelector('.referrals').innerText")
+    assert.match(funnel,/18 次转审 → 15 场会议[\s\S]*未通过 9[\s\S]*出错 3/)
+    await js("document.querySelector('.referrals summary').click()")
+    assert.match(await js("document.querySelector('.referrals').innerText"),/旧记录终审出错 2 场[\s\S]*#104、#105/)
+    await js("document.querySelector('.referrals').scrollIntoView()")
+    await bounds();await snap('referrals-mobile')
+    await js("document.querySelector('.referrals summary').click();window.scrollTo(0,0)")
     await bounds();await snap('outcomes-mobile')
     await until("document.querySelector('.batches')?.innerText.includes('20.0%')")
     assert.match(await js("document.querySelector('.batches').innerText"),/25 项未完成/)

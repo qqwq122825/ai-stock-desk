@@ -512,7 +512,8 @@ def api_approval_outcomes(q, body):
 
 @route("GET", "/api/committee")
 def api_committee_list(q, body):
-    rows = db.all("SELECT id,ts,symbol,name,account,intent,mode,committee_runs.trigger,status,decision,confidence,price,error "
+    from core import committee
+    rows = db.all("SELECT id,ts,symbol,name,account,intent,mode,committee_runs.trigger,status,decision,confidence,price,error,final "
                   "FROM committee_runs WHERE COALESCE(NULLIF(account,''),'paper')=? ORDER BY id DESC LIMIT 50",
                   (q.get("account", "paper"),))
     if not rows:
@@ -523,6 +524,8 @@ def api_committee_list(q, body):
                     % ",".join("?" for _ in run_ids), run_ids):
         ws[w["run_id"]] = w
     for r in rows:
+        if committee.final_failed(db.jloads(r.pop("final"), None)):
+            r["final_error"] = True
         w = ws.get(r["id"])
         if w:
             r["watch"] = {"status": w["status"], "entry": w["entry"], "kind": w["kind"], "rerun_id": w["rerun_id"]}

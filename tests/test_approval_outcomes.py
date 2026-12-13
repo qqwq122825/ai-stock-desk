@@ -224,6 +224,68 @@ class ApprovalOutcomes(Base):
         self.assertEqual((r["outcome"], r["buys"], r["net_pnl"]), ("recorded", 1, None))
         self.assertEqual(self.items(), [])
 
+    def test_transfers_preserve_original_meeting_and_exclude_legacy_errors(self):
+        self.add(1, status="rejected")
+        self.add(2, status="rejected")
+        self.add(3, acct="live", status="rejected")
+        for rid in (1, 2, 3):
+            final = dict(decision="pass", error=rid != 2, gate_notes=["PRIVATE_TEST"])
+            db.run("UPDATE committee_runs SET decision='pass',final=? WHERE id=?", (json.dumps(final), rid))
+        a = dict(symbol=self.sym, account="paper", action="buy", status="committee_running", committee_run=1)
+        self.log_actions(1, [], [a, dict(a, account="live", committee_run=3), dict(a, action="sell")])
+        self.log_actions(2, [], [a, dict(a, committee_run=2), dict(a, committee_run=3), dict(a, committee_run=True),
+                                 dict(a, symbol="sh600000"), dict(a, status="rejected")])
+        with patch.object(db, "run", side_effect=AssertionError), patch.object(market, "get_kline", side_effect=AssertionError):
+            r = committee.approval_outcomes("paper")["referrals"]
+            self.assertEqual(r, dict(account="paper", scanned=2, partial=False, receipts=6, unmatched=3,
+                                     items=[dict(id=2, count=1, state="noted"), dict(id=1, count=2, state="legacy_error")]))
+            self.assertEqual(committee.approval_outcomes("live")["referrals"]["items"],
+                             [dict(id=3, count=1, state="legacy_error")])
+            listing = app.api_committee_list({}, {})
+            self.assertTrue(listing[1]["final_error"])
+            self.assertNotIn("final_error", listing[0])
+            self.assertNotIn("PRIVATE_TEST", str(listing)+str(r))
+            with patch("time.time", return_value=self.clock.timestamp()):
+                self.assertIsNone(committee.current_review(self.sym))  # 到期，没有重新授权
+        self.assertEqual(db.one("SELECT status FROM committee_runs WHERE id=1")["status"], "rejected")
+
+    def test_referral_states_ignore_text_and_do_not_guess_missing_data(self):
+        for status, choice, final, expected in [
+                ("rejected", "pass", {"decision":"pass","summary":"error"}, "pass"),
+                ("rejected", "wait", {"decision":"wait"}, "wait"),
+                ("approved", "buy", {"decision":"buy"}, "approved"),
+                ("rejected", "pass", {"decision":"pass","error":"true"}, "unknown"),
+                ("rejected", "pass", {"decision":"wait"}, "unknown"),
+                ("rejected", "pass", [], "unknown"), ("running", None, {}, "active"),
+                ("error", None, {}, "error")]:
+            row = dict(status=status, decision=choice, final=json.dumps(final), finished_at=100)
+            self.assertEqual(committee._referral_state(row), expected)
+        self.log_actions(1, [], [])
+        db.run("UPDATE decisions SET results='bad' WHERE id=1")
+        self.assertTrue(committee.approval_outcomes("paper")["referrals"]["partial"])
+        self.add()
+        with patch.object(committee, "_referral_history", side_effect=RuntimeError):
+            r = committee.approval_outcomes("paper")
+            self.assertIsNone(r["referrals"])
+            self.assertEqual([x["id"] for x in r["items"]], [1])
+
+    def test_referrals_bounded_by_global_decision_window(self):
+        self.add()
+        self.log_actions(1, [], [dict(symbol=self.sym, account="paper", action="buy",
+                                      status="committee_running", committee_run=1)])
+        db.run("WITH RECURSIVE seq(n) AS (SELECT 2 UNION ALL SELECT n+1 FROM seq WHERE n<601) "
+               "INSERT INTO decisions(id,ts,results) SELECT n,?,? FROM seq",
+               (self.clock.timestamp(), json.dumps({"actions":[]})))
+        r = committee._referral_history("paper")
+        self.assertEqual((r["scanned"], r["receipts"], r["items"]), (600, 0, []))
+
+    def test_stats_skip_explicit_model_failure_before_loading_prices(self):
+        self.add(1, status="rejected")
+        db.run("UPDATE committee_runs SET decision='pass',final=? WHERE id=1", (json.dumps({"error":True}),))
+        with patch.object(market, "get_kline", side_effect=AssertionError):
+            r = committee.stats(1)
+        self.assertEqual((r["runs_considered"],r["runs_evaluated"],r["skipped"]["final_error"]), (1,0,1))
+
     def test_maturity_requires_all_distinct_closed_bars(self):
         self.add()
         self.add(2, 11, 16, sym="sh600036")

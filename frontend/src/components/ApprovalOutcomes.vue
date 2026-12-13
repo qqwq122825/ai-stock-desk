@@ -1,12 +1,18 @@
 <script setup>
 import {computed,ref,watch,onBeforeUnmount} from 'vue'
-import {liveApi,denialLabels} from '../live-api.js'
+import {liveApi,denialLabels,referralSummary} from '../live-api.js'
 import {createReadResource} from '../resource.js'
 const props=defineProps({account:{type:String,required:true},snapshot:Object})
 const {value,loading,error,load,cancel}=createReadResource()
 const expanded=ref(false)
 const paper=computed(()=>props.account==='paper')
 const items=computed(()=>value.value?.items || [])
+const refs=computed(()=>referralSummary(value.value?.referrals,props.account))
+const groups={approved:'通过',wait:'等条件',pass:'未通过',noted:'未通过 · 附门槛说明',
+  error:'审核出错',legacy_error:'旧记录终审出错',active:'进行中',unknown:'待核实'}
+function meetings(state){
+  return refs.value.items.filter(r=>r.state===state).map(r=>'#'+r.id+(r.count>1?'（'+r.count+' 次转审）':'')).join('、')
+}
 const closed=computed(()=>items.value.filter(r=>r.outcome==='closed'))
 const net=computed(()=>closed.value.reduce((n,r)=>n+Math.round(r.net_pnl*100),0)/100)
 const money=x=>x.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2})
@@ -44,6 +50,30 @@ onBeforeUnmount(cancel)
 </script>
 <template>
   <slot name="before" :outcomes="error || loading ? null : value"/>
+  <section v-if="value?.referrals!==undefined" class="panel referrals" aria-label="买入请求转审">
+    <header><h2>买入请求转审</h2><small v-if="refs">{{paper?'模拟盘':'实盘'}} · 最近 {{refs.scanned}} 条系统决策中</small></header>
+    <p v-if="!refs" role="status">暂时无法核对转审记录，不按零计算。</p>
+    <template v-else>
+      <p v-if="error" class="warn">读取失败，以下为上次记录。</p>
+      <p v-if="!refs.receipts">可读取的回执中未见本账户转审。</p>
+      <details v-else>
+        <summary>
+          <b>{{refs.receipts}} 次转审 → {{refs.items.length}} 场会议</b>
+          <span>通过 {{refs.counts.approved}}</span><span>等条件 {{refs.counts.wait}}</span>
+          <span>未通过 {{refs.denied}}</span><span class="warn">出错 {{refs.failed}}</span>
+          <span v-if="refs.counts.active">进行中 {{refs.counts.active}}</span>
+          <span v-if="refs.counts.unknown">待核实 {{refs.counts.unknown}}</span>
+          <em>按会议核对</em>
+        </summary>
+        <p>同账户、同股、同一会议只算一次。只统计买入请求转交的审核，不与收盘选股批次相加。</p>
+        <div v-for="(label,key) in groups" :key="key">
+          <p v-if="refs.counts[key]" class="meeting-line"><strong>{{label}} {{refs.counts[key]}} 场</strong><span>{{meetings(key)}}</span></p>
+        </div>
+        <p v-if="refs.counts.legacy_error" class="warn">旧记录虽标为未通过，但终审明确报错，已归入出错，不计为否决。</p>
+      </details>
+      <p v-if="refs.unmatched || refs.partial" class="warn">{{refs.unmatched?refs.unmatched+' 次转审无法匹配会议。':''}}{{refs.partial?'部分系统记录不完整，仅显示已核实的回执。':''}}</p>
+    </template>
+  </section>
   <section class="panel follow" aria-label="批准后复盘">
     <header><h2>批准后复盘</h2><small>{{paper?'模拟盘':'实盘回填'}} · 最近 20 次批准</small></header>
     <p v-if="error" class="warn" role="status">暂时无法核对成交，{{value?'下方为上次记录。':'未按零计算。'}} <button @click="refresh" :disabled="loading">重新读取</button></p>
@@ -74,6 +104,19 @@ onBeforeUnmount(cancel)
   </section>
 </template>
 <style scoped>
+.referrals{padding:16px clamp(12px,2vw,22px);font-size:13px;line-height:1.65;overflow-wrap:anywhere}
+.referrals header,.referrals summary{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:baseline}
+.referrals h2{font-size:17px;margin:0}
+.referrals small,.referrals p{font-size:12px;color:var(--desk-muted);margin:5px 0}
+.referrals summary{cursor:pointer;margin-top:7px;list-style:none;font-variant-numeric:tabular-nums}
+.referrals summary::-webkit-details-marker{display:none}
+.referrals summary em{color:var(--desk-accent);font-style:normal;margin-left:auto}
+.referrals summary em:after{content:' ＋'}
+.referrals details[open] em:after{content:' －'}
+.referrals .meeting-line{display:grid;grid-template-columns:145px 1fr;gap:8px}
+.referrals strong{color:var(--desk-text)}
+.referrals .warn{color:#ffd088}
+@media(max-width:600px){.referrals b{width:100%}.referrals summary{gap:5px 12px}}
 .follow{padding:18px clamp(12px,2vw,22px);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .follow header,.figures{display:flex;gap:10px 16px;align-items:baseline;flex-wrap:wrap}
 .follow h2{margin:0;font-size:17px}
