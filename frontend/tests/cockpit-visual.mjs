@@ -35,6 +35,9 @@ const bars=Array.from({length:120},(_,i)=>{
   return {t,o,c,h:Math.max(o,c)+.13,l:Math.min(o,c)-.1,v:140000+80000*Math.sin(i/3)}
 }).filter(b=>new Date(b.t).getUTCDay()%6!==0)
 const averages=n=>bars.map((_,i)=>i<n-1?null:bars.slice(i+1-n,i+1).reduce((t,b)=>t+b.c,0)/n)
+const curve=fn=>bars.map((_,i)=>fn(i-bars.length+1))
+const macd={dif:curve(i=>.042+.021*i),dea:curve(()=>.01),hist:curve(i=>.064+.042*i)}
+const kdj={k:curve(i=>50-13*Math.cos(i*.4)),d:curve(()=>50),j:curve(i=>50-39*Math.cos(i*.4))}
 let scenario='data';const requests=[], errors=[]
 const srv=http.createServer((req,res)=>{
   const url=new URL(req.url,'http://127.0.0.1'), n=url.pathname==='/v2/'?'index.html':url.pathname.startsWith('/v2/')?url.pathname.substring(4):''
@@ -64,7 +67,7 @@ const srv=http.createServer((req,res)=>{
       account:'paper',id:6-i,ts_str:'12-0'+(8-i)+' 10:21:04',name:'星河样本',symbol:'sh600694',shares:100,
       source,side,price:12.325,amount:1232.50,fee:5.02,decision_id,pnl,note:i===0?'计划#12 测试触发，模拟退出':'仅用于隔离测试'}))]
   else if(url.pathname==='/api/watchlist')data=[{symbol:ticker.symbol,name:ticker.name,quote:ticker},{symbol:'sz000001',name:'远航样本'}]
-  else if(url.pathname==='/api/stock/sh600694')data={symbol:ticker.symbol,quote:ticker,kline:bars,ma5:averages(5),ma10:averages(10),ma20:averages(20)}
+  else if(url.pathname==='/api/stock/sh600694')data={symbol:ticker.symbol,quote:ticker,kline:bars,ma5:averages(5),ma10:averages(10),ma20:averages(20),macd,kdj}
   else if(url.pathname==='/api/stock/sz000001')data={symbol:'sz000001',quote:null,kline:[]}
   else if(url.pathname==='/api/screen')data={latest:{account:a,ts:'12-01 15:08',candidates:stocks}}
   else if(url.pathname==='/api/recovery/history'){
@@ -237,18 +240,47 @@ try{
     await until("document.querySelector('.plot canvas') && document.querySelectorAll('.level').length===11")
     assert.match(await js("document.querySelector('.chart-card').innerText"),/2026-12-11 16:14:45/)
     await bounds();await snap('market-desktop')
+    assert.equal(await js("document.querySelector('.evidence time').textContent"),bars.at(-1).t)
+    assert.equal(await js("document.querySelectorAll('.indicators article').length"),3)
+    assert.match(await js("document.querySelector('.evidence').innerText"),/指标方向不一致/)
+    await js("document.querySelector('.evidence').scrollIntoView({block:'center'})")
+    await snap('readout-desktop')
+    const point=await js("(()=>{const r=document.querySelector('.plot canvas').getBoundingClientRect();return {x:r.left+r.width*.62,y:r.top+r.height*.3}})()")
+    for(const type of ['mouseMoved','mousePressed','mouseReleased'])
+      await call('Input.dispatchMouseEvent',{type,...point,button:'left',clickCount:1})
+    await until("document.querySelector('.comparison').innerText.includes('历史回看')")
+    assert.notEqual(await js("document.querySelector('.evidence time').textContent"),bars.at(-1).t)
+    await js("document.querySelector('.replay button:last-child').click()")
+    await until("document.querySelector('.comparison').innerText.includes('最新一根')")
+    await js("document.querySelector('.indicators article:nth-child(2) .event').click()")
+    await until("document.querySelector('.indicators article:nth-child(2)').innerText.includes('本根金叉')")
+    assert.equal(await js("document.querySelector('.evidence time').textContent"),bars.at(-2).t)
+    assert.equal(await js("document.querySelector('.periods:last-of-type button[aria-pressed=true]').textContent"),'MACD')
+    await js("document.querySelector('.replay button').click()")
+    await until("document.querySelector('.comparison').innerText.includes('历史回看')")
+    assert.equal(await js("document.querySelector('.evidence time').textContent"),bars.at(-3).t)
+    await js("document.querySelector('.replay button:last-child').click()")
+    await until("document.querySelector('.comparison').innerText.includes('最新一根')")
+    assert(requests.some(([,u])=>u.endsWith('period=day&count=150')))
     for(const i of [2,3,1]){
       await js("document.querySelector('.periods:last-of-type button:nth-child("+i+")').click()")
       await until("document.querySelector('.plot canvas') && document.querySelector('.periods:last-of-type button:nth-child("+i+")').ariaPressed==='true'")
     }
     assert.equal(requests.filter(([,p])=>p.startsWith('/api/stock/')).length,1)
+    await js("scrollTo(0,0)")
     await layout(390,844);await bounds();await snap('market-mobile')
+    await js("document.querySelector('.evidence').scrollIntoView({block:'center'});document.querySelector('.replay button').click()")
+    await until("document.querySelector('.comparison').innerText.includes('历史回看')")
+    await snap('readout-mobile')
+    assert.equal(requests.filter(([,p])=>p.startsWith('/api/stock/')).length,1)
     await js("document.querySelector('.periods button:nth-child(2)').click()")
     await until("document.querySelector('.plot canvas') && document.querySelector('.periods button:nth-child(2)').ariaPressed==='true'")
     assert.equal(requests.filter(([,p])=>p.includes('period=week')).length,1)
+    assert(await js("document.querySelector('.comparison').innerText.includes('最新一根')"))
+    assert.match(await js("document.querySelector('.evidence h3').innerText"),/周线/)
     await js("document.querySelector('.ticker-list a:last-child').click()")
     await until("document.querySelector('.chart-card')?.innerText.includes('暂时没有可用')")
-    assert.equal(await js("document.querySelectorAll('.plot canvas,.level').length"),0)
+    assert.equal(await js("document.querySelectorAll('.plot canvas,.level,.evidence').length"),0)
     await bounds()
   }
   if(mode==='after'){

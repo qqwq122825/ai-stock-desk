@@ -2,13 +2,23 @@
 import {ref,computed,watch,onBeforeUnmount,onMounted} from 'vue'
 import {liveApi} from '../live-api.js'
 import {createReadResource} from '../resource.js'
-import {isSymbol,parseSymbol,periods,chartOptions,loadCharts} from '../market.js'
+import {isSymbol,parseSymbol,periods,chartOptions,loadCharts,indicatorReadout} from '../market.js'
 const props=defineProps({symbol:String,account:String})
 const watchRows=createReadResource(),stock=createReadResource()
 const {value:rows,loading:watchLoading,error:watchError}=watchRows
 const {value:data,loading,error}=stock
 const period=ref('day'),lower=ref('成交量'),query=ref(''),warning=ref(''),chartError=ref(false),plot=ref(null)
 const selected=computed(()=>props.symbol || rows.value?.[0]?.symbol || '')
+const cursor=ref(null)
+const readout=computed(()=>indicatorReadout(data.value,cursor.value??undefined))
+function locate(row){
+  if(row.name!=='均线')lower.value=row.name
+  selectBar(row.last.index)
+}
+function selectBar(i){
+  if(!data.value||!Number.isInteger(i)||i<0||i>=data.value.bars.length)return
+  cursor.value=i===data.value.bars.length-1?null:i
+}
 const quote=computed(()=>data.value?.quote)
 const label=computed(()=>quote.value?.name || rows.value?.find(x=>x.symbol===selected.value)?.name || selected.value)
 const link=s=>'#'+props.account+'/market/'+s
@@ -51,12 +61,28 @@ async function render(){
     const lib=await loadCharts()
     if(id!==epoch||!plot.value) return
     chart=lib.init(plot.value)
-    chart.setOption(chartOptions(data.value,lower.value))
+    chart.setOption(chartOptions(data.value,lower.value,readout.value?.index))
+    chart.getZr().on('click',event=>{
+      if(!chart)return
+      const point=[event.offsetX,event.offsetY]
+      for(const gridIndex of [0,1]){
+        if(!chart.containPixel({gridIndex},point))continue
+        const pos=chart.convertFromPixel({gridIndex},point)
+        if(pos)selectBar(Math.round(pos[0]))
+        break
+      }
+    })
     observer=new ResizeObserver(()=>chart?.resize())
     observer.observe(plot.value)
   }catch{if(id===epoch){clear();chartError.value=true}}
 }
-watch([data,lower],render,{flush:'post'})
+watch(data,()=>{cursor.value=null;render()},{flush:'post'})
+watch([cursor,lower],([pos],[prev])=>{
+  if(!chart || !data.value)return
+  const zoom=chart.getOption().dataZoom?.[0]
+  const index=pos??(prev!==pos?data.value.bars.length-1:undefined)
+  chart.setOption(chartOptions(data.value,lower.value,index,zoom),{notMerge:true})
+},{flush:'post'})
 onMounted(()=>{window.scrollTo(0,0);list()})
 onBeforeUnmount(()=>{clear();stock.cancel();watchRows.cancel()})
 </script>
@@ -94,7 +120,39 @@ onBeforeUnmount(()=>{clear();stock.cancel();watchRows.cancel()})
           <div ref="plot" role="img" :aria-label="label+' '+periods[period]+'，截至 '+data.bars.at(-1).t" class="plot"></div>
           <p v-if="chartError" role="alert">图表未能加载。<button @click="render">重试图表</button></p>
           <div class="periods"><button v-for="k in ['成交量','MACD','KDJ']" :key="k" :aria-pressed="k===lower" @click="lower=k">{{k}}</button><small>K 线截至 {{data.bars.at(-1).t}}</small></div>
-          <small>红涨绿跌 · 滑动或缩放查看历史 · 未结束的周期仍可能变化</small>
+          <section v-if="readout" class="evidence" aria-label="指标对照">
+            <header>
+              <h3>指标对照 <span>{{periods[period]}}</span></h3>
+              <div class="replay">
+                <button aria-label="上一根 K 线" :disabled="readout.index===0" @click="selectBar(readout.index-1)">‹</button>
+                <time :datetime="readout.at.replace(' ','T')">{{readout.at}}</time>
+                <button aria-label="下一根 K 线" :disabled="cursor===null" @click="selectBar(readout.index+1)">›</button>
+                <button :disabled="cursor===null" @click="selectBar(data.bars.length-1)">{{cursor===null?'最新':'回最新'}}</button>
+              </div>
+            </header>
+            <p class="comparison" aria-live="polite">
+              <b :class="{past:cursor!==null}">{{cursor===null?'最新一根':'历史回看'}}</b>
+              收 {{price(readout.close)}} · {{readout.summary}}
+            </p>
+            <div class="indicators">
+              <article v-for="row in readout.rows" :key="row.name" :class="{active:row.name===lower}">
+                <div class="indicator-name"><strong>{{row.name}}</strong>
+                  <span :class="tone(row.sign)">{{row.label}}</span>
+                </div>
+                <template v-if="row.ready">
+                  <div class="numbers">
+                    <span v-for="[name,value] of row.values" :key="name">{{name}} <b>{{value}}</b></span>
+                  </div>
+                  <button v-if="row.last && !row.cross" class="event" :title="row.last.at"
+                    @click="locate(row)" :aria-label="row.name+row.last.kind+'，定位到 '+row.last.at">{{row.last.age}} 根前{{row.last.kind}} · 定位 →</button>
+                  <small v-else-if="row.cross" :class="tone(row.sign)">本根{{row.cross}}</small>
+                  <small v-else>可比区间内未见交叉</small>
+                </template>
+                <small v-else>暂不判断</small>
+              </article>
+            </div>
+            <small>点击图中任一根回看，仅对照该根及之前的数据。{{cursor!==null?'上方报价和盘口不随回看变化。':''}}未收盘数值可能变化，交叉不代表买卖决定。</small>
+          </section>
         </template>
       </div>
       <aside class="panel depth"><h2>五档盘口</h2>
@@ -175,5 +233,38 @@ header,.toolbar{justify-content:space-between}
   .periods small,.quote-strip small{width:100%;margin:0}
   .quote-strip{gap:6px 12px}
   .quote-strip strong:nth-child(2){flex:1 0 45%}
+}
+.evidence{border-top:1px solid var(--desk-edge);padding-top:14px;container-type:inline-size}
+.evidence h3{margin:0;font-size:15px}
+.evidence h3 span{margin-left:5px;color:var(--desk-muted);font-size:12px;font-weight:400}
+.replay,.indicator-name,.numbers,.indicators{display:flex;align-items:center;gap:7px}
+.replay{flex-wrap:wrap;gap:5px}
+.replay time{font-size:12px;font-weight:600}
+.replay button{min-height:28px;min-width:29px;padding:2px 7px;color:var(--desk-accent);font-size:12px}
+.replay button[aria-label]{font-size:17px;line-height:1.1}
+.market .comparison{margin:9px 0 10px;color:var(--desk-text);font-size:13px}
+.comparison b{margin-right:5px;color:var(--desk-accent)}
+.comparison .past{color:#ffcd79}
+.indicators{align-items:stretch;margin-bottom:8px}
+.indicators article{flex:1;min-width:0;border-radius:9px;padding:10px 11px;background:var(--desk-bg);border:1px solid var(--desk-edge);overflow-wrap:anywhere}
+.indicators .active{border-color:var(--desk-accent)}
+.indicator-name{flex-wrap:wrap;justify-content:space-between;font-size:13px}
+.numbers{color:var(--desk-muted);font-size:11px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:8px 0;gap:4px}
+.numbers b{display:block;font-size:12px;font-weight:500;color:var(--desk-text);margin-top:3px}
+.indicators .event{border:0;background:none;color:var(--desk-accent);font-size:12px;padding:3px 0}
+.indicators .event:hover{text-decoration:underline}
+.evidence>small{display:block;line-height:1.55}
+@container(max-width:650px){
+  .indicators{display:grid;grid-template-columns:minmax(0,1fr)}
+  .indicators article{padding:9px 11px;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center}
+  .indicator-name{justify-content:start}
+  .numbers{grid-area:2/1/3/3;margin:5px 0 0}
+  .numbers b{display:inline}
+  .indicators article>small{text-align:right}
+}
+@container(max-width:400px){
+  .evidence header{gap:8px}
+  .replay button{min-height:32px}
+  .indicator-name{font-size:12px}
 }
 </style>

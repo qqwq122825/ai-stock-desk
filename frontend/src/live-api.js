@@ -244,7 +244,7 @@ export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return
     },
     async market(symbol,period,s){
       if(!isSymbol(symbol) || !Object.hasOwn(periods,period)) throw new Error('股票代码或周期不正确')
-      const raw=await request('/api/stock/'+symbol+'?period='+period+'&count=120',s)
+      const raw=await request('/api/stock/'+symbol+'?period='+period+'&count='+(period==='day'?150:120),s)
       return stockData(raw,symbol,period)
     },
     async detail(a,id,symbol,s){
