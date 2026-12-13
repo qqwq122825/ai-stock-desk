@@ -180,6 +180,12 @@ def check_tradable(quote, side):
         raise OrderError("%s 跌停/无买盘，卖不出" % quote["name"])
 
 
+def paper_buy_price(quote, slip):
+    """模拟买入定仓和撮合共用同一个含滑点价格。"""
+    px = round((quote["ask1"] or quote["price"]) * (1 + slip), 3)
+    return min(px, quote["limit_up"]) if quote.get("limit_up") else px
+
+
 def paper_execute(symbol, side, shares, quote=None, price_type="market", limit_price=None,
                   source="manual", decision_id=None, note=""):
     cfg = load_config()
@@ -190,10 +196,7 @@ def paper_execute(symbol, side, shares, quote=None, price_type="market", limit_p
     check_tradable(quote, side)
     slip = cfg["paper"]["slippage_pct"]
     if side == "buy":
-        px = quote["ask1"] or quote["price"]
-        px = round(px * (1 + slip), 3)
-        if quote.get("limit_up"):
-            px = min(px, quote["limit_up"])
+        px = paper_buy_price(quote, slip)
         if price_type == "limit" and limit_price and px > limit_price:
             raise OrderError("限价 %.3f 低于卖一 %.3f，未成交" % (limit_price, px))
         shares = round_buy_shares(symbol, shares)

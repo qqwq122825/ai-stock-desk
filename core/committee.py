@@ -585,8 +585,9 @@ def _run_async_locked(sym, account="paper", intent="open", trigger="auto", then_
                            position_pct=pct,
                            confidence=res.get("confidence", 0.7),
                            reason="投研委员会#%d通过：%s" % (res["run_id"], res.get("thesis", "")[:120]))
-                act.pop("shares", None)
-                act.pop("amount", None)
+                if account != "paper":
+                    act.pop("shares", None)
+                    act.pop("amount", None)
                 agent.apply_decision({"market_view": "委员会#%d 自动执行" % res["run_id"], "actions": [act]},
                                      agent="committee#%d" % res["run_id"], trigger=trigger, expected_review_id=res["run_id"])
             else:

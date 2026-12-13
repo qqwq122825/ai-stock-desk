@@ -223,8 +223,8 @@ def _sector_pct(sym, name=""):
         return None
 
 
-def _paper_quote_current(q, symbol, today):
-    """模拟计划按触发时的同一份盘口撮合，不用昨日或已经过时的价格。"""
+def paper_quote_current(q, symbol, today):
+    """模拟成交按触发时的同一份盘口撮合，不用昨日或已经过时的价格。"""
     if not q or q.get("suspended") or q.get("symbol") != symbol or q.get("date") != today:
         return False
     try:
@@ -248,7 +248,7 @@ def paper_sale_ready(hit, quote):
     checks = plan["checks"]
     if checks.get(hit["key"]) != today:
         return False
-    if _paper_quote_current(quote, plan["symbol"], today) and quote["bid1"] > 0 and market.is_market_open():
+    if paper_quote_current(quote, plan["symbol"], today) and quote["bid1"] > 0 and market.is_market_open():
         return True
     # 此时尚未尝试撮合。保留复核资格，不能把提交结果未知的异常当作未成交。
     checks.setdefault("_paper_wait", {})[hit["key"]] = today
@@ -270,7 +270,7 @@ def check_all(quotes, intel_map=None, kline_fn=None, positions=None, *, paper_au
         if not q or q.get("suspended") or not ps:
             continue
         paper = paper_auto and p["account"] == "paper"
-        if paper and not _paper_quote_current(q, p["symbol"], today):
+        if paper and not paper_quote_current(q, p["symbol"], today):
             continue
         price = q["price"]
         mom = (p.get("style") or "swing") == "momentum"

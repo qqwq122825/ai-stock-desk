@@ -527,6 +527,42 @@ def size_and_check(acct, act, q, snap, cfg, watch_syms, regime_cap=None, cap_pct
 
 
 # ---------------- 执行决策 ----------------
+def _paper_buy_terms(act, quote, cfg):
+    """仅缩紧模拟买入：审核前和回调后均以有效盘口核对原请求。"""
+    from . import plans
+    symbol = market.normalize(act["symbol"])
+    if (not plans.paper_quote_current(quote, symbol, market.today_str())
+            or not math.isfinite(quote["ask1"]) or quote["ask1"] <= 0):
+        raise OrderError("模拟买入：当前盘口过期、不匹配或无卖盘，等待新决策")
+    kind = act.get("price_type", "market")
+    limit = act.get("limit_price")
+    if kind not in ("market", "limit") or (kind == "limit" and limit is None):
+        raise OrderError("模拟买入：委托类型无效或缺少限价")
+    for key in ("shares", "amount", "position_pct", "limit_price"):
+        if act.get(key) is not None and float(act[key]) <= 0:
+            raise OrderError("模拟买入：%s 上限必须大于零" % key)
+    price = broker.paper_buy_price(quote, cfg["paper"]["slippage_pct"])
+    if not math.isfinite(price) or price <= 0:
+        raise OrderError("模拟买入：预计成交价无效")
+    if limit is not None and price > float(limit):
+        raise OrderError("模拟买入：含滑点价格 %.3f 超出原限价 %.3f" % (price, float(limit)))
+    return price
+
+
+def _paper_buy_size(act, n, quote, price, equity):
+    """不能用股数/金额覆盖委员会或请求中的仓位上限；实际成交额不含手续费。"""
+    if act.get("shares") is not None:
+        n = min(n, int(act["shares"]))
+    if act.get("amount") is not None:
+        n = min(n, int(float(act["amount"]) / price))
+    if act.get("position_pct") is not None:
+        n = min(n, int(equity * float(act["position_pct"]) / price))
+    n = broker.round_buy_shares(quote["symbol"], n)
+    if n <= 0:
+        raise OrderError("模拟买入：原请求上限按含滑点价格不足一手")
+    return n
+
+
 def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id=None):
     if isinstance(dec, str):
         from .llm import parse_json
@@ -603,12 +639,17 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                     denial_source = "confidence"
                     raise OrderError("置信度 %.2f 低于阈值 %.2f" % (conf, cfg["risk"]["min_confidence"]))
                 q = market.get_quote(act["symbol"])
+                paper_buy = acct == "paper" and side == "buy"
+                if paper_buy and expected_review_id is None:
+                    denial_source = "execution"
+                    paper_price = _paper_buy_terms(act, q, cfg)
+                    denial_source = None
                 r["symbol"], r["name"] = q["symbol"], q["name"]
                 snap = broker.snapshot(acct)
                 cap_pct = None
                 if side == "buy" and (cfg["committee"]["required_for_buy"] or expected_review_id is not None):
                     from . import committee, llm
-                    run = committee.current_review(q["symbol"], acct)
+                    run = committee.current_review(act["symbol"] if paper_buy else q["symbol"], acct)
                     if expected_review_id is not None and (not run or run["id"] != expected_review_id):
                         denial_source = "review"
                         raise OrderError("投研委员会#%d不再是当前授权，忽略旧会议回调" % expected_review_id)
@@ -621,10 +662,15 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                         raise OrderError("最新投研委员会#%d：%s；本次不买" % (run["id"], reason))
                     if not run:
                         if cfg["committee"]["auto_run_builtin"] and llm.enabled():
+                            request = {"accounts": [acct], "position_pct": act.get("position_pct")}
+                            if paper_buy:
+                                # 只透传原始上限；账户、方向、批准号和价格仍由本次流程确定。
+                                for key in ("shares", "amount", "price_type", "limit_price"):
+                                    if act.get(key) is not None:
+                                        request[key] = act[key]
                             started = committee.run_async(q["symbol"], acct, "add" if any(
                                 p["symbol"] == q["symbol"] for p in snap["positions"]) else "open",
-                                trigger="门禁:" + agent, then_execute={"accounts": [acct],
-                                                                     "position_pct": act.get("position_pct")})
+                                trigger="门禁:" + agent, then_execute=request)
                             r.update(status="committee_running", summary=None, committee_run=started["run_id"],
                                      error="未过投研委员会，已%s内置委员会#%d审核，通过后自动执行"
                                            % ("启动" if started["started"] else "在进行", started["run_id"]))
@@ -633,9 +679,16 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                         denial_source = "review"
                         raise OrderError("新建仓/加仓需先通过投研委员会：python3 agent_cli.py committee start %s"
                                          % q["symbol"])
+                    if paper_buy and expected_review_id is not None:
+                        r["committee_run"] = run["id"]
+                        denial_source = "execution"
+                        paper_price = _paper_buy_terms(act, q, cfg)
+                        denial_source = None
                     cap_pct = (run["final"] or {}).get("position_pct")
                     ent = (run["final"] or {}).get("entry_max")
                     px = q["ask1"] or q["price"]
+                    if paper_buy:
+                        px = max(px, paper_price)
                     if ent and px > float(ent) * 1.01:
                         denial_source = "entry"
                         raise OrderError("现价 %.3f 高于委员会#%d 入场上限 %.3f，不追" % (px, run["id"], float(ent)))
@@ -652,15 +705,31 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                         stop = ap[0]["stop_loss"] if ap else None
                 ab = dict(act, action=side)
                 denial_source = "risk"
-                n = size_and_check(acct, ab, q, snap, cfg, watch_syms,
+                size_quote = dict(q, ask1=max(q["ask1"], paper_price)) if paper_buy else q
+                n = size_and_check(acct, ab, size_quote, snap, cfg, watch_syms,
                                    regime_cap=regime_cap_for(acct) if side == "buy" else None, cap_pct=cap_pct, stop=stop)
                 denial_source = None
                 if ab.get("_sizing"):
                     r["sizing"] = ab["_sizing"]
                 if acct == "paper":
+                    price_type, limit_price = act.get("price_type", "market"), act.get("limit_price")
+                    if paper_buy:
+                        denial_source = "risk"
+                        n = _paper_buy_size(act, n, q, paper_price, snap["equity"])
+                        # 快照、择时和定仓可能耗时，再核对同一授权及报价，不沿用旧批准或换价执行。
+                        if r.get("committee_run"):
+                            denial_source = "review"
+                            current = committee.current_review(q["symbol"], acct)
+                            if (not current or current["id"] != r["committee_run"]
+                                    or current["status"] != "approved" or not current["finished_at"]):
+                                raise OrderError("模拟买入：撮合前审核已过期或被替代")
+                        denial_source = "execution"
+                        if _paper_buy_terms(act, q, cfg) != paper_price:
+                            raise OrderError("模拟买入：定仓期间盘口已变化，等待新决策")
+                        price_type, limit_price = "limit", paper_price
                     denial_source = "execution"
-                    t = broker.paper_execute(q["symbol"], side, n, quote=q, price_type=act.get("price_type", "market"),
-                                             limit_price=act.get("limit_price"), source="ai", decision_id=did,
+                    t = broker.paper_execute(q["symbol"], side, n, quote=q, price_type=price_type,
+                                             limit_price=limit_price, source="ai", decision_id=did,
                                              note=act.get("reason", "")[:200])
                     denial_source = None
                     r.update(status="filled", trade=t,
