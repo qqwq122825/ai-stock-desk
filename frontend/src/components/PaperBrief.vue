@@ -4,6 +4,7 @@ import {paperBrief} from '../paper-brief.js'
 const props=defineProps({auto:Object,system:Object,stale:Boolean})
 const brief=computed(()=>paperBrief(props.auto,props.system,props.stale))
 const first=computed(()=>brief.value?.items[0])
+const recovery=computed(()=>brief.value?.balanceReview)
 const review=computed(()=>brief.value?.recheck)
 const trade=computed(()=>brief.value?.trade)
 </script>
@@ -45,6 +46,7 @@ const trade=computed(()=>brief.value?.trade)
       <p v-if="stale" class="warn">上次快照，暂不能确认恢复进度。</p>
       <p v-else-if="brief.balance" class="warn">请检查模型额度。后续巡检按新行情判断，不补发旧指令。</p>
       <p v-else class="meta">接口成功不等于审核通过或成交。</p>
+      <p v-if="brief.balanceUnavailable" class="warn">额度复审记录暂不可用，请稍后核对。</p>
       <a v-if="brief.check" href="#paper/screen">收盘任务计划复查：{{brief.check}} →</a>
     </div>
     <div class="review-strip" v-if="review">
@@ -58,6 +60,18 @@ const trade=computed(()=>brief.value?.trade)
         <p>{{review.detail}}</p>
       </div>
       <a :href="review.link">{{review.link==='#paper/holdings'?'查看成交':'查看审核'}} →</a>
+    </div>
+    <div class="review-strip balance-review" v-if="recovery">
+      <div>
+        <h3>额度复审 · <a :href="'#paper/market/'+recovery.symbol">{{recovery.symbol}}</a></h3>
+        <span class="meta">今日最近一次 · 原审核 #{{recovery.prior}} · {{recovery.failed}} 报 402</span>
+      </div>
+      <div>
+        <strong :class="recovery.tone">{{recovery.title}}</strong>
+        <span class="meta" v-if="recovery.decision">{{recovery.decision}}<template v-if="recovery.review"> → {{recovery.review}}</template></span>
+        <p>{{recovery.detail}}</p>
+      </div>
+      <a :href="recovery.link">{{recovery.link==='#paper/holdings'?'查看成交':'查看审核'}} →</a>
     </div>
   </section>
   <p v-else class="brief-missing">决策速览暂不可用，<a href="/?tools=paper#feed">查看决策记录 →</a></p>

@@ -722,6 +722,10 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
     if session_recheck:
         results["session_recheck"] = {k: session_recheck[k] for k in ("symbol", "prior_run_id", "account")}
 
+    if balance_recheck:
+        # 服务端提示与实际送审回执分开；模型原文不能自行标记为额度恢复。
+        results["balance_recheck"] = {k: balance_recheck[k] for k in ("symbol", "prior_run_id", "account")}
+
     for w in dec.get("watchlist_add") or []:
         try:
             s = market.normalize(w["symbol"] if isinstance(w, dict) else w)

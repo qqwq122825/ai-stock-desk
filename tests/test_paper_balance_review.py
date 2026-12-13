@@ -274,3 +274,127 @@ class PaperBalanceReview(Base):
         self.assertEqual(sum(bool(r) for r in results), 1)
         self.assertEqual(len(db.all("SELECT id FROM committee_runs")), 2)
         self.assertFalse(db.all("SELECT id FROM trades"))
+
+    def receipt(self):
+        from core import autopilot
+        with patch.object(llm, "chat", side_effect=AssertionError("no model")), \
+                patch.object(db, "run", side_effect=AssertionError("read only")):
+            result = autopilot._paper_brief(self.now.timestamp())
+        self.assertNotIn("balance_review_unavailable", result)
+        self.assertNotIn("PRIVATE", str(result["balance_review"]))
+        return result["balance_review"]
+
+    def test_home_balance_review_to_later_fill(self):
+        old = self.first()
+        self.assertEqual(self.receipt()["state"], "interrupted")
+        self.advance(601)
+        self.action.update(action="hold", reason="等待回踩")
+        d = llm.decide(self.timer)
+        self.assertEqual(d["balance_recheck"], {"account": "paper", "symbol": self.sym, "prior_run_id": old})
+        self.assertEqual(self.receipt()["reason"], "等待回踩")
+        self.advance(601)
+        self.action.update(action="buy")
+        retry = llm.decide(self.timer)
+        r = self.receipt()
+        self.assertEqual((r["state"], r["id"], r["run"]), ("approved", retry["decision_id"],
+                                                        retry["actions"][0]["committee_run"]))
+        self.assertNotIn("trade_id", r)
+        self.advance(601)
+        new = llm.decide(self.timer)
+        filled = self.receipt()
+        self.assertEqual((filled["state"], filled["follow"], filled["trade_id"]),
+                         ("filled", new["decision_id"], new["actions"][0]["trade"]["trade_id"]))
+        db.run("UPDATE trades SET decision_id=?", (retry["decision_id"],))
+        self.assertEqual(self.receipt()["state"], "approved")
+        self.advance(86400)
+        self.assertIsNone(self.receipt())
+
+    def test_home_balance_never_infer_from_reason_or_other_account(self):
+        old = self.first()
+        self.advance(601)
+        self.action.update(action="hold", reason="https://example.invalid/PRIVATE")
+        llm.decide(self.timer)
+        self.assertEqual(self.receipt()["reason"], "")
+        db.run("UPDATE decisions SET results=?", ('{"actions":[]}',))
+        self.assertEqual(self.receipt()["state"], "interrupted")
+        run = db.one("SELECT * FROM committee_runs WHERE id=?", (old,))
+        for field, value in [("account", "live"), ("intent", "add"), ("trigger", "每日收盘自动"),
+                             ("final", '{"error":true,"error_kind":"balance","http_status":"402"}'),
+                             ("final", '{"error":true,"summary":"402"}')]:
+            db.run("UPDATE committee_runs SET "+field+"=? WHERE id=?", (value, old))
+            self.assertIsNone(self.receipt())
+            db.run("UPDATE committee_runs SET "+field+"=? WHERE id=?", (run[field], old))
+
+    def test_home_balance_requires_both_referral_and_meeting(self):
+        old = self.first()
+        self.advance(601)
+        retry = llm.decide(self.timer)
+        a = retry["actions"][0]
+        rid = a["committee_run"]
+        self.assertEqual(self.receipt()["state"], "approved")
+        for change in (dict(recovery_of=True), dict(recovery_of=old+1), dict(committee_run=old),
+                       dict(account="live"), dict(symbol="sh600865"), dict(status="filled")):
+            wrong = dict(retry, actions=[dict(a, **change)])
+            db.run("UPDATE decisions SET results=? WHERE id=?", (json.dumps(wrong), retry["decision_id"]))
+            self.assertEqual(self.receipt()["state"], "prompted")
+        db.run("UPDATE decisions SET results=? WHERE id=?", (json.dumps(retry), retry["decision_id"]))
+        db.run("UPDATE committee_runs SET trigger='manual' WHERE id=?", (rid,))
+        self.assertEqual(self.receipt()["state"], "prompted")
+
+    def test_home_balance_review_denial_and_second_failure(self):
+        self.first()
+        self.advance(601)
+        self.action["confidence"] = .01
+        llm.decide(self.timer)
+        self.assertEqual(self.receipt()["denial"], "confidence")
+        self.advance(601)
+        self.action["confidence"] = .95
+        self.fail = "technical"
+        llm.decide(self.timer)
+        self.assertEqual(self.receipt()["state"], "balance_again")
+        self.advance(601)
+        self.fail = None
+        llm.decide(self.timer)
+        self.assertEqual(self.receipt()["state"], "balance_again")
+        self.assertFalse(db.all("SELECT id FROM trades"))
+
+    def test_home_balance_reject_wrong_trade_link_or_non_llm(self):
+        self.first()
+        self.advance(601)
+        llm.decide(self.timer)
+        self.advance(601)
+        d = llm.decide(self.timer)
+        self.assertEqual(self.receipt()["state"], "filled")
+        act = d["actions"][0]
+        for change in (dict(committee_run=999), dict(trade=dict(act["trade"], trade_id=True)),
+                       dict(trade=dict(act["trade"], account="live")), dict(trade=dict(act["trade"], shares=999)),
+                       dict(trade=dict(act["trade"], price=99)), dict(action="sell"), dict(recovery_of=1)):
+            wrong = dict(d, actions=[dict(act, **change)])
+            db.run("UPDATE decisions SET results=? WHERE id=?", (json.dumps(wrong), d["decision_id"]))
+            self.assertEqual(self.receipt()["state"], "approved")
+        db.run("UPDATE decisions SET results=?,agent='committee#2' WHERE id=?", (json.dumps(d), d["decision_id"]))
+        self.assertEqual(self.receipt()["state"], "approved")
+
+    def test_home_balance_distinguishes_unfinished_wait_fail_and_unknown(self):
+        self.first()
+        self.advance(601)
+        a = llm.decide(self.timer)["actions"][0]
+        for status, decision, final, expected in [
+                ("running", None, {}, "reviewing"), ("rejected", "wait", {"decision": "wait"}, "wait"),
+                ("rejected", "pass", {"decision": "pass"}, "declined"),
+                ("rejected", "pass", {"error": True}, "error"), ("error", None, {}, "error"),
+                ("approved", "buy", {"decision": "pass"}, "unverified")]:
+            end = None if status == "running" else self.now.timestamp()
+            db.run("UPDATE committee_runs SET status=?,decision=?,final=?,finished_at=? WHERE id=?",
+                   (status, decision, json.dumps(final), end, a["committee_run"]))
+            self.assertEqual(self.receipt()["state"], expected)
+
+    def test_home_balance_failure_isolated_and_never_on_live(self):
+        from core import autopilot
+        with patch.object(autopilot, "_paper_balance_review", side_effect=ValueError("PRIVATE")) as read:
+            self.assertNotIn("paper_brief", autopilot.status(None, "live"))
+            read.assert_not_called()
+            result = autopilot._paper_brief(self.now.timestamp())
+            self.assertTrue(result["balance_review_unavailable"])
+            self.assertNotIn("PRIVATE", str(result))
+            self.assertEqual(result["items"], [])

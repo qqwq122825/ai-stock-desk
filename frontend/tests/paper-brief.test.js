@@ -57,3 +57,36 @@ test('新审核、审核批准和成交逐级核实',()=>{
   assert.equal(card(fill).link,'#paper/holdings')
   for(const change of [{trade_id:0},{run:44},{prior:0},{at:NaN},{symbol:'x'}])assert.equal(card({...fill,...change}),null)
 })
+
+const balance={account:'paper',symbol:'sh600694',prior:8,failed_at:t-700,state:'interrupted'}
+const reminded={...balance,id:20,at:t-80,state:'prompted'}
+const recovery=(r,stale=false)=>brief({balance_review:r},stale).balanceReview
+test('模型渠道恢复不能冒充额度复审，过期或错户隐藏',()=>{
+  assert.equal(brief({channels:{committee:{state:'after_balance',at:t,balance_at:t-900}}}).balanceReview,null)
+  assert.match(recovery(balance).title,/额度中断/)
+  assert.match(recovery(reminded).title,/提醒/)
+  assert.match(recovery({...reminded,state:'hold'}).title,/观望/)
+  assert.match(recovery({...reminded,state:'denied',denial:'risk'}).detail,/风控/)
+  for(const patch of [{account:'live'},{symbol:'bad'},{failed_at:t-86400},{failed_at:t+999},{id:0},{at:t-999},{run:9}]){
+    assert.equal(recovery({...reminded,...patch}),null)
+  }
+  assert.equal(recovery(balance,true),null)
+  const broken=brief({balance_review_unavailable:true,balance_review:balance})
+  assert.equal(broken.balanceReview,null)
+  assert.equal(broken.balanceUnavailable,true)
+})
+test('首场 402、复审结果和后续独立决策的成交逐级展示',()=>{
+  const a={...reminded,run:9}
+  for(const [state,label] of [['reviewing','进行中'],['balance_again','再次遇到 402'],['error','出错'],
+    ['wait','等待'],['declined','未通过'],['approved','曾通过'],['unverified','重新送审']]){
+    const row=recovery({...a,state})
+    assert(row.title.includes(label))
+    assert.equal(row.link,'#paper/reviews')
+  }
+  const done={...a,state:'filled',follow:21,trade_id:9}
+  assert.match(recovery(done).detail,/新决策 #21 对应模拟成交 #9/)
+  assert.equal(recovery(done).link,'#paper/holdings')
+  for(const patch of [{follow:20},{follow:0},{run:8},{trade_id:null},{state:'approved'},{state:'constructor'}]){
+    assert.equal(recovery({...done,...patch}),null)
+  }
+})

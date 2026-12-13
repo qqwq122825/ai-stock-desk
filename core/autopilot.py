@@ -332,6 +332,114 @@ def _recheck_outcome(out, payload, res, now):
         out.update(state="filled", trade_id=tid)
 
 
+def _balance_error(run):
+    marker = db.jloads(run["final"])
+    return (run["status"] == "error" and run["decision"] is None and isinstance(marker, dict)
+            and marker.get("error") is True and marker.get("error_kind") == "balance"
+            and type(marker.get("http_status")) is int and marker["http_status"] == 402)
+
+
+def _balance_fill(out, finished, now):
+    """必须是复审完成后的另一条内置决策，且会议号、决策号和成交号三者一致。"""
+    rows = db.all("SELECT t.id AS tid,t.shares,t.price,d.id AS did,d.results FROM trades t JOIN decisions d ON d.id=t.decision_id "
+                  "WHERE t.account='paper' AND t.symbol=? AND t.source='ai' AND t.side='buy' "
+                  "AND d.id>? AND d.ts>=? AND d.ts<=t.ts AND t.ts<=? AND d.agent LIKE ? ORDER BY t.id LIMIT 20",
+                  (out["symbol"], out["id"], finished, now, "llm:%"))
+    for row in rows:
+        res = db.jloads(row["results"])
+        if (not isinstance(res, dict) or not _positive(res.get("decision_id")) or res["decision_id"] != row["did"]
+                or not isinstance(res.get("actions"), list)):
+            continue
+        for a in res["actions"]:
+            if (not isinstance(a, dict) or a.get("account") != "paper" or a.get("action") != "buy"
+                    or a.get("symbol") != out["symbol"] or a.get("status") != "filled" or "recovery_of" in a
+                    or not _positive(a.get("committee_run")) or a["committee_run"] != out["run"]):
+                continue
+            trade = a.get("trade")
+            if (isinstance(trade, dict) and trade.get("symbol") == out["symbol"] and trade.get("side") == "buy"
+                    and trade.get("account") == "paper" and _positive(trade.get("trade_id"))
+                    and trade["trade_id"] == row["tid"] and _positive(trade.get("shares"))
+                    and trade["shares"] == row["shares"] and type(trade.get("price")) in (int, float)
+                    and trade["price"] > 0 and abs(trade["price"] - float(row["price"])) < 1e-6):
+                out.update(state="filled", follow=row["did"], trade_id=row["tid"])
+                return
+
+
+def _paper_balance_review(now):
+    """当日最近一场有明确 402 的模拟开仓门禁。只看服务端回执，不从模型文字、余额或其他调用推断。"""
+    from . import committee
+    dt = market.datetime.fromtimestamp(now, market.CN_TZ)
+    midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    rows = db.all("SELECT id,symbol,ts,finished_at,status,decision,final FROM committee_runs "
+                  "WHERE account='paper' AND mode='builtin' AND intent='open' AND status='error' "
+                  "AND committee_runs.trigger LIKE ? AND ts>=? AND finished_at>=ts AND finished_at<=? "
+                  "ORDER BY id DESC LIMIT 20", ("门禁:llm:%", midnight, now))
+    old = next((r for r in rows if _balance_error(r) and _symbol(r["symbol"]) and _positive(r["id"])), None)
+    if not old:
+        return
+    prior, sym = old["id"], old["symbol"]
+    out = dict(account="paper", prior=prior, symbol=sym, failed_at=old["finished_at"], state="interrupted")
+    rows = db.all("SELECT id,ts,payload,results FROM decisions WHERE ts>=? AND ts<=? AND results LIKE ? "
+                  "ORDER BY id DESC LIMIT 60", (old["finished_at"], now, '%"balance_recheck"%'))
+    for d in rows:
+        res = db.jloads(d["results"])
+        hint = res.get("balance_recheck") if isinstance(res, dict) else None
+        if (not isinstance(hint, dict) or hint.get("account") != "paper" or hint.get("symbol") != sym
+                or not _positive(hint.get("prior_run_id")) or hint["prior_run_id"] != prior
+                or not _positive(res.get("decision_id")) or res["decision_id"] != d["id"]):
+            continue
+        out.update(id=d["id"], at=d["ts"], state="prompted")
+        payload = db.jloads(d["payload"])
+        req = payload.get("actions") if isinstance(payload, dict) else None
+        acts = res.get("actions")
+        if not isinstance(req, list) or not isinstance(acts, list) or not all(isinstance(a, dict) for a in req + acts):
+            return out
+
+        def same(a):
+            try:
+                return market.normalize(a.get("symbol")) == sym
+            except ValueError:
+                return False
+
+        asks = [a for a in req if same(a) and a.get("accounts") == ["paper"]]
+        replies = [a for a in acts if same(a) and a.get("account") == "paper"]
+        if len(asks) == 1 and not replies and str(asks[0].get("action")).lower() == "hold":
+            out.update(state="hold", reason=_short(asks[0].get("reason")))
+            return out
+        if len(replies) != 1 or replies[0].get("action") != "buy":
+            return out
+        a = replies[0]
+        if a.get("status") == "rejected":
+            out.update(state="denied", denial=committee._denial_source(replies))
+            return out
+        rid = a.get("committee_run")
+        if (len(asks) != 1 or str(asks[0].get("action")).lower() != "buy" or a.get("status") != "committee_running"
+                or not _positive(a.get("recovery_of")) or a["recovery_of"] != prior
+                or not _positive(rid) or rid <= prior):
+            return out
+        run = db.one("SELECT ts,finished_at,status,decision,final FROM committee_runs WHERE id=? AND symbol=? "
+                     "AND account='paper' AND mode='builtin' AND intent='open' AND committee_runs.trigger=?",
+                     (rid, sym, committee._PAPER_RETRY + str(prior)))
+        if not run or not d["ts"] <= run["ts"] <= now:
+            return out
+        out.update(run=rid, state="unverified")
+        if run["status"] == "running" and not run["finished_at"]:
+            out.update(state="reviewing")
+        elif run["finished_at"] and run["ts"] <= run["finished_at"] <= now:
+            state = committee._referral_state(run)
+            if _balance_error(run):
+                out.update(state="balance_again")
+            elif state in ("error", "legacy_error"):
+                out.update(state="error")
+            elif state in ("noted", "pass", "wait"):
+                out.update(state="wait" if state == "wait" else "declined")
+            elif state == "approved" and run["decision"] == "buy":
+                out.update(state="approved")
+                _balance_fill(out, run["finished_at"], now)
+        return out
+    return out
+
+
 def _paper_brief(now):
     # 独立降级：统计读取失败不能影响主快照，更不能触发一次模型请求。
     brief = {"account": "paper"}
@@ -351,6 +459,10 @@ def _paper_brief(now):
         brief["recheck"] = _paper_recheck(now)
     except Exception:
         brief["recheck"] = None
+    try:
+        brief["balance_review"] = _paper_balance_review(now)
+    except Exception:
+        brief["balance_review_unavailable"] = True
     return brief
 
 

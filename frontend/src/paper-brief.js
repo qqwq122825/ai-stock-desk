@@ -63,7 +63,9 @@ export function paperBrief(auto,system,stale=false){
   const check=!stale&&p?.account==='paper'&&p.state==='waiting'&&p.monitor_running===true&&ts(next)&&next>now &&
     next>Date.now()/1000 && /^\d{8}$/.test(p.day) && p.day===String(system.now).slice(0,10).replaceAll('-','') &&
     new Date(next*1000+28800000).toISOString().slice(0,10).replaceAll('-','')===p.day
-  return {recheck:recheck(b.recheck,now,stale),items,empty:Array.isArray(b.items)&&!b.items.length?'近 30 条记录中未见相关决策':'决策回执暂不可用',
+  return {balanceReview:b.balance_review_unavailable?null:balanceReview(b.balance_review,now,stale),
+    balanceUnavailable:!stale&&b.balance_review_unavailable===true,
+    recheck:recheck(b.recheck,now,stale),items,empty:Array.isArray(b.items)&&!b.items.length?'近 30 条记录中未见相关决策':'决策回执暂不可用',
     trade:fill(b.trade),tradeEmpty:b.trade_unavailable||b.trade!=null?'成交信息待核实':'暂无自动成交记录',
     channels,usage:!b.channels?'用量记录不可用':b.partial?'仅部分记录':'近 7 天',
     check:check?when(next):'',balance:b.channels?.decision?.state==='balance'}
@@ -94,4 +96,38 @@ function recheck(r,now,stale){
   if(r.state==='filled' && id(r.trade_id))return {...view,title:'模拟买入已成交',tone:'good',
     detail:'已核对模拟成交 #'+r.trade_id,link:'#paper/holdings'}
   return null
+}
+
+// 只展示本日最新一场有明确 402 的开仓审核。渠道成功和其他同股决策不能代替复审回执。
+function balanceReview(r,now,stale){
+  const today=t=>ts(t)&&t<=now+60&&Math.floor((t+28800)/86400)===Math.floor((now+28800)/86400)
+  if(stale||!Number.isFinite(now)||r?.account!=='paper'||!isSymbol(r.symbol)||!id(r.prior)||!today(r.failed_at))return null
+  const base={prior:r.prior,failed:when(r.failed_at).slice(-5),symbol:r.symbol,link:'#paper/reviews',tone:''}
+  if(r.state!=='filled'&&(r.follow!=null||r.trade_id!=null))return null
+  if(r.state==='interrupted'&&r.id==null&&r.at==null&&r.run==null)
+    return {...base,title:'原审核因额度中断',tone:'warn',detail:'尚未核实复审提示。盘中须重新判断，只有新的模拟买入意向才可能触发一次复审。'}
+  if(!id(r.id)||!today(r.at)||r.at<r.failed_at)return null
+  base.decision=when(r.at).slice(-5)+' 巡检 #'+r.id
+  if(r.run==null){
+    if(r.state==='prompted')return {...base,title:'已提醒 AI',detail:'暂无可核实的同股复审申请，不视为已复审。'}
+    if(r.state==='hold')return {...base,title:'本轮观望，未送复审',detail:text(r.reason)||'AI 没有提出新的模拟买入。'}
+    if(r.state==='denied')return {...base,title:'本轮申请被拒',tone:'warn',detail:denied(r.denial)+'，未核实重新送审。'}
+    return null
+  }
+  if(!id(r.run)||r.run<=r.prior)return null
+  base.review='复审 #'+r.run
+  if(r.state==='filled'&&id(r.follow)&&r.follow>r.id&&id(r.trade_id))
+    return {...base,title:'后续模拟买入已成交',tone:'good',link:'#paper/holdings',detail:'新决策 #'+r.follow+' 对应模拟成交 #'+r.trade_id+'，不是补发旧单。'}
+  const states={
+    reviewing:['复审进行中','本轮只做审核，不执行买入。'],
+    balance_again:['复审再次遇到 402','本次自动复审已用完，不会循环重试或补单。','warn'],
+    error:['复审出错','未形成有效结论，不代表否决。','warn'],
+    unverified:['已重新送审','复审结论暂未核实。'],
+    wait:['复审建议等待','未获得买入授权。'],
+    declined:['复审未通过','未获得买入授权。'],
+    approved:['复审曾通过','通过不自动补单，仍须新决策。尚未核实对应的模拟买入。']
+  }
+  if(!Object.hasOwn(states,r.state))return null
+  const [title,detail,tone='']=states[r.state]
+  return {...base,title,detail,tone}
 }

@@ -52,6 +52,9 @@ const srv=http.createServer((req,res)=>{
   else if(url.pathname==='/api/autopilot'&&['live','paper'].includes(a))data={ai_accounts:['paper'],llm_enabled:true,market_open:false,trading_day:true,phase_note:scenario==='recovery'?'今天已收盘':'9:30 开盘后开始',
     today:scenario==='recovery'?{committee:6,approved:1,decisions:0}:{committee:0,approved:0,decisions:0},steps,
     paper_brief:scenario==='offline'?null:{account:'paper',
+      balance_review:scenario==='recovery'?{account:'paper',prior:49,symbol:'sh600694',
+        failed_at:Date.parse('2026-12-01T10:00:00+08:00')/1000,state:'filled',id:62,
+        at:Date.parse('2026-12-01T10:12:00+08:00')/1000,run:51,follow:64,trade_id:12}:null,
       recheck:{account:'paper',prior:44,symbol:'sz000001',expired_at:Date.parse('2026-12-01T06:00:00+08:00')/1000,state:'expired'},
       items:[{id:57,at:1796000400,symbol:'sz000001',name:'远航样本',state:'rejected',side:'buy',denial:'entry',reason:'走势转强，等待回踩确认。'},
         {id:56,at:1796000340,side:'buy',symbol:'sz000001',state:'referred',run:48}],
@@ -202,7 +205,14 @@ try{
     const batch=await js("document.querySelector('.batch').innerText")
     for(const piece of ['已完成 5 / 10','通过 1','等待 2','未通过 2','未完成 5','402','日 K']) assert(batch.includes(piece))
     await bounds();await snap('recovery-mobile')
-    await layout(1440,900);await bounds();await snap('recovery-desktop')
+    const receipt=await js("document.querySelector('.balance-review').innerText")
+    for(const word of ['额度复审','原审核 #49','巡检 #62','复审 #51','后续模拟买入已成交','新决策 #64','模拟成交 #12'])assert(receipt.includes(word),word)
+    assert.equal(await js("document.querySelector('.balance-review>a').getAttribute('href')"),'#paper/holdings')
+    await js("document.querySelector('.balance-review').scrollIntoView({block:'center'})")
+    await bounds();await snap('balance-review-mobile')
+    await layout(1440,900);await js('scrollTo(0,0)');await bounds();await snap('recovery-desktop')
+    await js("document.querySelector('.balance-review').scrollIntoView({block:'center'})")
+    await snap('balance-review-desktop')
   }
   if(mode==='after'){
     await layout(1440,900);await js("document.querySelector('a[href=\"#paper/screen\"]').click()")
