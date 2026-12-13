@@ -355,6 +355,17 @@ def build_context(with_ticks=True, with_intel=True, *, session_recheck=False):
                 extra["session_recheck"] = hint
         except Exception as exc:
             log.warning("跳过模拟盘收盘过期提示: %s", type(exc).__name__)
+    if session_recheck and with_intel and not extra:
+        try:
+            from . import committee
+            hint = committee.paper_balance_candidate(cfg)
+            if hint and hint["symbol"] in stocks:
+                _paper_buy_terms(hint, quotes[hint["symbol"]], cfg)
+                extra["balance_recheck"] = hint
+        except OrderError:
+            pass  # 无有效卖盘时不提示。
+        except Exception as exc:
+            log.warning("跳过模拟盘额度复审提示: %s", type(exc).__name__)
     return {
         **extra,
         "now": now.strftime("%Y-%m-%d %H:%M:%S %a"),
@@ -695,7 +706,8 @@ def _paper_sell_terms(act, quote, snap):
                 raise OrderError("模拟卖出：按可卖持仓比例计算不足一股")
 
 
-def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id=None, session_recheck=None):
+def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id=None, session_recheck=None,
+                   balance_recheck=None):
     if isinstance(dec, str):
         from .llm import parse_json
         dec = parse_json(dec)
@@ -770,13 +782,14 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                 if acct not in cfg["ai"]["accounts"]:
                     denial_source = "authorization"
                     raise OrderError("账户 %s 未授权给 AI（设置 ai.accounts）" % acct)
-                rechecking = (session_recheck and side == "buy"
-                              and market.normalize(act["symbol"]) == session_recheck["symbol"])
+                reminder = session_recheck or balance_recheck
+                rechecking = (reminder and side == "buy"
+                              and market.normalize(act["symbol"]) == reminder["symbol"])
                 if rechecking:
                     if (act.get("accounts") != ["paper"] or not cfg["committee"]["required_for_buy"]
                             or not cfg["committee"]["auto_run_builtin"]):
                         denial_source = "authorization"
-                        raise OrderError("过期复核仅限明确指定模拟盘并启用重新审议的买入")
+                        raise OrderError("复核仅限明确指定模拟盘并启用重新审议的买入")
                 if conf < cfg["risk"]["min_confidence"]:
                     denial_source = "confidence"
                     raise OrderError("置信度 %.2f 低于阈值 %.2f" % (conf, cfg["risk"]["min_confidence"]))
@@ -792,6 +805,29 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                 if side == "buy" and (cfg["committee"]["required_for_buy"] or expected_review_id is not None):
                     from . import committee, llm
                     run = committee.current_review(act["symbol"] if paper_buy else q["symbol"], acct)
+                    if rechecking and balance_recheck:
+                        denial_source = "review"
+                        if (not paper_buy or expected_review_id is not None or not run or run["status"] != "error"
+                                or run["id"] != balance_recheck["prior_run_id"]
+                                or any(p["symbol"] == q["symbol"] for p in snap["positions"])):
+                            raise OrderError("额度复审条件已变化，本轮不买")
+                        # 只为仍能通过当前盘口、资金和风险预检的明确新意向申请复审。
+                        denial_source = "risk"
+                        size_quote = dict(q, ask1=max(q["ask1"], paper_price))
+                        n = size_and_check(acct, dict(act, action="buy"), size_quote, snap, cfg, watch_syms,
+                                           regime_cap=regime_cap_for(acct), stop=act.get("stop_loss"))
+                        _paper_buy_size(act, n, q, paper_price, snap["equity"])
+                        denial_source = "execution"
+                        _paper_buy_terms(act, q, cfg)
+                        denial_source = "review"
+                        started = committee.retry_paper_balance(balance_recheck)
+                        if not started or not started["started"]:
+                            raise OrderError("额度复审条件已变化或已有新会议，本轮不买")
+                        r.update(status="committee_running", committee_run=started["run_id"],
+                                 recovery_of=run["id"], summary=None,
+                                 error="额度故障后已重新送审 #%d，仅审核不补单，须等待新决策" % started["run_id"])
+                        results["actions"].append(r)
+                        continue
                     if rechecking and run and run["id"] <= session_recheck["prior_run_id"]:
                         denial_source = "review"
                         raise OrderError("过期复核不得复用旧批准")

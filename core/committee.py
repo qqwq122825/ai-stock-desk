@@ -374,11 +374,12 @@ class BalanceUnavailable(RuntimeError):
 
 
 class ReviewBatch:
-    """仅在本次自动收盘尝试内共享。用首个真实请求检查 402 后开放并发，不额外付费试探。"""
+    """一次收盘批次或一场模拟盘门禁。首个真实请求检查 402 后开放并发，不额外付费试探。"""
     def __init__(self):
-        self._first = threading.Lock()
-        self._ready = threading.Event()
-        self._blocked = threading.Event()
+        from threading import Event, Lock
+        self._first = Lock()
+        self._ready = Event()
+        self._blocked = Event()
 
     def check(self):
         if self._blocked.is_set():
@@ -455,6 +456,10 @@ def run_builtin(sym, account="paper", intent="open", trigger="manual", progress=
     if not llm.enabled():
         raise RuntimeError("内置大模型未启用，请用外部模式：agent_cli.py committee start %s" % sym)
     ai_cfg = dict(load_config()["ai"])
+    paper_gate = (batch is None and account == "paper" and isinstance(trigger, str)
+                  and trigger.startswith(("门禁:", _PAPER_RETRY)))
+    if paper_gate:
+        batch = ReviewBatch()
     if batch is not None:
         batch.check()
         ai_cfg["_review_batch"] = batch
@@ -516,7 +521,12 @@ def run_builtin(sym, account="paper", intent="open", trigger="manual", progress=
         return res
     except Exception as e:
         PROGRESS.pop(rid, None)
-        db.run("UPDATE committee_runs SET status='error',error=?,finished_at=? WHERE id=?", (str(e), time.time(), rid))
+        if paper_gate and isinstance(e, BalanceUnavailable):
+            marker = json.dumps({"error": True, "error_kind": "balance", "http_status": 402})
+            db.run("UPDATE committee_runs SET status='error',error=?,finished_at=?,final=? "
+                   "WHERE id=? AND status='running'", (str(e), time.time(), marker, rid))
+        else:
+            db.run("UPDATE committee_runs SET status='error',error=?,finished_at=? WHERE id=?", (str(e), time.time(), rid))
         raise
 
 
@@ -532,6 +542,68 @@ def _core(d):
 
 _running = {}      # (account, symbol) -> (thread, run_id)
 _running_lock = threading.RLock()
+
+
+_PAPER_RETRY = "模拟盘额度复审#"
+
+
+def paper_balance_candidate(cfg):
+    """只认本日模拟盘开仓门禁明确记录的 402。不把文本、旧错误、复审或收盘任务视为重试依据。"""
+    now = market.now()
+    hm = now.strftime("%H%M")
+    iv = cfg["ai"].get("llm_interval_min")
+    gate = cfg["committee"]
+    if (type(iv) is not int or iv <= 0 or "paper" not in cfg["ai"]["accounts"]
+            or not gate["required_for_buy"] or not gate["auto_run_builtin"]
+            or now.weekday() >= 5 or not ("0940" <= hm < "1130" or "1300" <= hm < "1450")
+            or not market.is_market_open(now)):
+        return
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    cutoff = now.timestamp() - max(10, iv) * 60
+    rows = db.all("SELECT id,symbol,ts,finished_at,final FROM committee_runs WHERE account='paper' "
+                  "AND mode='builtin' AND intent='open' AND status='error' AND decision IS NULL AND trigger LIKE ? "
+                  "AND ts>=? AND finished_at<=? ORDER BY id DESC LIMIT 20", ("门禁:llm:%", day, cutoff))
+    for row in rows:
+        marker = db.jloads(row["final"])
+        if (not isinstance(marker, dict) or marker.get("error") is not True
+                or marker.get("error_kind") != "balance" or type(marker.get("http_status")) is not int
+                or marker["http_status"] != 402
+                or not row["ts"] <= row["finished_at"]):
+            continue
+        sym, rid = row["symbol"], row["id"]
+        current = current_review(sym, "paper")
+        if (not current or current["id"] != rid or current["status"] != "error"
+                or not current["trigger"].startswith("门禁:llm:")
+                or db.one("SELECT id FROM trades WHERE account='paper' AND symbol=? AND ts>=? LIMIT 1",
+                          (sym, row["ts"]))
+                or db.one("SELECT symbol FROM positions WHERE account='paper' AND symbol=? AND shares>0", (sym,))
+                or not db.one("SELECT symbol FROM watchlist WHERE symbol=?", (sym,))):
+            continue
+        # 若额度在终审时耗尽，不能以复审绕过已经记录的风控否决。
+        risk = db.one("SELECT content FROM committee_opinions WHERE run_id=? AND role='risk' ORDER BY id DESC LIMIT 1",
+                      (rid,))
+        if risk:
+            op = db.jloads(risk["content"])
+            if (not isinstance(op, dict) or op.get("error") or op.get("veto") is not False
+                    or op.get("max_position_pct") == 0):
+                continue
+        return {"symbol": sym, "prior_run_id": rid, "account": "paper", "authorized": False,
+                "instruction": "上次开仓审核因模型额度不足中止，不是批准。请按当前行情独立判断，"
+                               "没有新买点就观望。仅当仍有买入理由且明确指定模拟盘时可重新申请；"
+                               "本轮只重新审核，不执行旧单或本轮申请，获批仍须等待新的决策。"}
+
+
+def retry_paper_balance(hint):
+    """只为新定时决策补一次全新审核，绝不携带旧下单动作。与网页手动重试共用同一把锁。"""
+    from . import llm
+    with _running_lock:
+        if not llm.enabled() or not hint or paper_balance_candidate(load_config()) != hint:
+            return
+        sym = hint["symbol"]
+        cur = _running.get(("paper", sym))
+        if cur and cur[0].is_alive():
+            return
+        return run_async(sym, "paper", "open", trigger=_PAPER_RETRY + str(hint["prior_run_id"]))
 
 
 def retry_run(run_id, account="paper"):
