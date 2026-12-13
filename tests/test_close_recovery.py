@@ -92,6 +92,53 @@ class TestCloseRecoveryScheduler(unittest.TestCase):
         self.assertEqual(self.state()["probes"], 1)
         self.assertFalse((self.directory / "daily_close.done").exists())
 
+    def test_402_spreads_remaining_checks_and_resumes_after_late_recharge(self):
+        self.run.side_effect = [self.failure, self.success]
+        self.probe.side_effect = [{"ok": False, "results": [{"code": 402}]}] * 4 + [{"ok": True}]
+        self.poll()
+        self.poll(minutes=10)
+        self.assertEqual(self.state()["probe_interval"], 19 * 60)
+        self.poll(minutes=18, monitor=types.SimpleNamespace(status={}))
+        self.assertEqual(self.probe.call_count, 1)
+        self.poll(minutes=1)
+        for _ in range(2):
+            self.poll(minutes=19)
+        self.assertEqual(self.run.call_count, 1)
+        self.poll(minutes=19, monitor=types.SimpleNamespace(status={}))
+        self.assertEqual(self.now.strftime("%H:%M"), "16:31")
+        self.assertEqual(self.state()["status"], "done")
+        self.assertNotIn("probe_code", self.state())
+        self.assertEqual(self.run.call_count, 2)
+        self.assertEqual(self.probe.call_count, 5)
+
+    def test_402_budget_and_final_probe_success_with_new_failure(self):
+        for ok in (False, True):
+            with self.subTest(last_probe_ok=ok):
+                self.now = self.now.replace(hour=15, minute=5)
+                self.job._save(dict(version=1, day=self.day, status="retry_wait", attempts=1,
+                                    probes=0, next_retry=self.now.timestamp()+600, checkpoint={}))
+                self.run.reset_mock()
+                self.run.return_value = self.failure
+                self.probe.reset_mock()
+                self.probe.side_effect = ([{"ok": False, "results": [{"code": 402}]}] * 5
+                                          + [{"ok": ok, "results": [{"code": 200 if ok else 402}]}])
+                for _ in range(116):
+                    self.poll(minutes=1)
+                self.assertEqual(self.probe.call_count, 6)
+                self.assertEqual(self.run.call_count, int(ok))
+                self.assertEqual(self.state()["status"], "exhausted")
+                self.assertEqual(self.state()["next_retry"], 0)
+                self.assertEqual(self.state().get("probe_code"), None if ok else 402)
+
+    def test_non_402_does_not_use_balance_schedule_or_save_error_text(self):
+        self.run.return_value = self.failure
+        self.probe.return_value = {"ok": False, "results": [{"code": 429, "message": "FIXTURE 402"}]}
+        self.poll()
+        self.poll(minutes=10)
+        self.assertEqual(self.state()["next_retry"], self.now.timestamp()+600)
+        self.assertNotIn("probe_code", self.state())
+        self.assertNotIn("FIXTURE", json.dumps(self.state()))
+
     def test_actual_attempts_are_bounded(self):
         self.run.return_value = self.failure
         self.poll()

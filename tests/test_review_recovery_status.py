@@ -47,6 +47,18 @@ class RecoveryStatus(unittest.TestCase):
             other=self.snap("live");self.assertEqual((other["state"],other["screen_id"],other["pending_symbols"]),("not_in_batch",None,[]))
         self.assertEqual(f.read_bytes(),before);self.assertEqual(list(self.base.iterdir()),files)
         with self.assertRaises(ValueError):self.snap("../")
+    def test_402_reason_and_actual_interval_are_visible_only_with_a_schedule(self):
+        self.cp.update(probe_code=402,probe_interval=1140,probes=1,next_retry=self.clock.timestamp()+1140)
+        self.save()
+        a=self.snap()
+        self.assertEqual((a["state"],a["interval_sec"],a["next_check_at"]),("waiting",1140,self.cp["next_retry"]))
+        self.assertIn("402",a["label"])
+        self.assertNotIn("402",self.snap("live")["label"])
+        self.cp.update(status="exhausted",probes=job.MAX_PROBES,next_retry=0)
+        self.save()
+        self.assertIn("402",self.snap()["label"])
+        self.assertIsNone(self.snap()["next_check_at"])
+
     def test_current_day_only_and_legacy_marker_never_promises_a_retry(self):
         self.save();self.clock+=datetime.timedelta(days=1)
         self.assertEqual((self.snap()["state"],self.snap()["next_check_at"]),("idle",None))

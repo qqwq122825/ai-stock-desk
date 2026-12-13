@@ -60,6 +60,13 @@ def _window(now):
     return 1505 <= now.hour * 100 + now.minute < 1700 and market.is_trading_day(now)
 
 
+def _balance_delay(now, probes):
+    """402 才摊开剩余探测；尽量覆盖到 16:50，保留至少十分钟给恢复。"""
+    remaining = MAX_PROBES - probes
+    last = now.replace(hour=16, minute=50, second=0, microsecond=0)
+    return max(RETRY_SECONDS, int((last - now).total_seconds() / remaining))
+
+
 def _errors(result):
     rows = [result] + list((result.get("accounts") or {}).values())
     return [str(x["error"]) for x in rows if x.get("error")] + [
@@ -115,6 +122,8 @@ def recovery_status(monitor, account):
             except FileNotFoundError:
                 pass
         if st and st["status"] == "exhausted":
+            if st.get("probe_code") == 402:
+                return show("exhausted", "上次短测余额或额度不足（402），本轮已停止；充值后不会自动重跑历史审核。")
             return show("exhausted", "本轮自动恢复已停止，没有下一次探测。")
         if not os.path.isfile(config.CONFIG_PATH):
             return show("unknown", "没有可核验的服务器配置，未显示下次探测。")
@@ -141,6 +150,14 @@ def recovery_status(monitor, account):
         return show("idle", "本日尚无需要恢复的收盘检查点，历史手动审核不会自动入队。")
     if st["next_retry"] >= now.replace(hour=17, minute=0, second=0, microsecond=0).timestamp():
         return show("outside_window", "下次间隔已超过本日截止时间，不再安排新探测。")
+    if st.get("probe_code") == 402:
+        interval = st.get("probe_interval")
+        if type(interval) is int and RETRY_SECONDS <= interval <= 7200:
+            out["interval_sec"] = interval
+        if st["next_retry"] <= now.timestamp():
+            return show("due", "上次短测余额或额度不足（402），已到下次检查时间，等待监控线程。")
+        out["next_check_at"] = st["next_retry"]
+        return show("waiting", "上次短测余额或额度不足（402），充值后下次短测成功才续审未完成项。")
     if st["next_retry"] <= now.timestamp():
         return show("due", "已到本轮最早探测时间，等待监控线程检查；尚不代表模型恢复。")
     out["next_check_at"] = st["next_retry"]
@@ -251,20 +268,35 @@ def _run(monitor, now):
         if not llm.enabled():
             monitor.status["daily"] = "收盘恢复暂停：内置模型已关闭或未配置"
             return
+        st.pop("probe_code", None)
+        st.pop("probe_interval", None)
         st.update(status="retry_wait", probes=st["probes"] + 1,
                   next_retry=now.timestamp() + RETRY_SECONDS,
                   message="等待恢复：先短测试模型连接，未重跑委员会")
         save()                         # 请求之前计数，重启不能绕过限额
         probe = llm.test_connection(committee_only=True)
         if not probe.get("ok"):
+            results = probe.get("results") or []
+            # 不从错误文本猜测欠费，也不记录模型回复、URL 或密钥。
+            balance = (len(results) == 1 and isinstance(results[0], dict)
+                       and results[0].get("code") == 402)
+            reason = ""
+            if balance:
+                st["probe_code"] = 402
+                reason = "余额或额度不足（402）；"
             if st["probes"] >= MAX_PROBES:
-                stop_recovery("失败：委员会模型探测已达上限，未完成项保留，不再自动调用。")
+                stop_recovery("失败：" + reason + "委员会模型探测已达上限，未完成项保留，不再自动调用。")
                 return
             current = market.now()
+            if balance:
+                st["probe_interval"] = _balance_delay(current, st["probes"])
+                st["next_retry"] = current.timestamp() + st["probe_interval"]
             if not _window(current) or not next_within_window(current, st["next_retry"]):
-                stop_recovery("失败：本日探测窗口已结束或下次探测将超时，未完成项保留。")
+                stop_recovery("失败：" + reason + "本日探测窗口已结束或下次探测将超时，未完成项保留。")
                 return
-            monitor.status["daily"] = st["message"] = "恢复探测未通过：10分钟后再试，17:00后不再自动发起"
+            when = market.datetime.fromtimestamp(st["next_retry"], market.CN_TZ).strftime("%H:%M:%S")
+            monitor.status["daily"] = st["message"] = (
+                "恢复探测未通过：" + reason + when + " 起再短测，成功才续审，17:00 截止")
             save()
             return
         # 短探测期间也可能关开关/跨过截止时间。
@@ -290,6 +322,8 @@ def _run(monitor, now):
                   message="失败：收盘流程未完成；10分钟后短探测再恢复，17:00截止")
         if st["attempts"] >= MAX_ATTEMPTS:
             st.update(status="exhausted", message="失败：收盘恢复已达次数上限，需人工检查；未标记完成")
+        elif st["probes"] >= MAX_PROBES:
+            st.update(status="exhausted", next_retry=0, message="失败：最后一次短测后仍有未完成项，探测次数已用完。")
         elif not next_within_window(market.now(), st["next_retry"]):
             st.update(status="exhausted", next_retry=0, message="失败：下次恢复超过当日窗口，未完成项保留，不再自动调用")
         save()
