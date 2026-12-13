@@ -302,9 +302,12 @@ class Monitor(threading.Thread):
                     broker.record_equity(a, quotes)
                 self._last_equity = time.time()
             iv = cfg["ai"].get("llm_interval_min") or 0
-            if iv and time.time() - self._last_llm_timer >= iv * 60 and llm.enabled():
-                self._last_llm_timer = time.time()
-                llm.decide_async("内置定时(%d分钟)" % iv, force=True)
+            now_ts = time.time()
+            # 异动和手动巡检同样构造全量上下文。按最近一次真实启动合并，忙碌检查不占新周期。
+            last = max(self._last_llm_timer, llm.last_decision_started())
+            if iv and now_ts - last >= iv * 60:
+                if llm.decide_async("内置定时(%d分钟)" % iv, force=True):
+                    self._last_llm_timer = now_ts
         else:
             now = market.now()
             d = now.strftime("%Y%m%d")
