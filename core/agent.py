@@ -563,6 +563,40 @@ def _paper_buy_size(act, n, quote, price, equity):
     return n
 
 
+def _check_paper_sell_quote(act, quote):
+    """只允许使用同一只股票当日有效的买盘。"""
+    from . import plans
+    symbol = market.normalize(act["symbol"])
+    if (not plans.paper_quote_current(quote, symbol, market.today_str())
+            or quote["bid1"] <= 0 or not market.is_market_open()):
+        raise OrderError("模拟卖出：休市、行情过期、标的不符或无买盘，等待新决策")
+
+
+def _paper_sell_terms(act, quote, snap):
+    """只修改当前账户的动作副本。明确给出的部分减仓不能退化为清仓。"""
+    _check_paper_sell_quote(act, quote)
+    kind, limit = act.get("price_type", "market"), act.get("limit_price")
+    if kind not in ("limit", "market") or (kind == "limit" and limit is None):
+        raise OrderError("模拟卖出：委托类型无效或缺少限价")
+    if limit is not None:
+        if float(limit) <= 0:
+            raise OrderError("模拟卖出：限价必须大于零")
+        act.update(price_type="limit", limit_price=float(limit))
+    qty, pct = act.get("shares"), act.get("position_pct")
+    if qty is None and pct is None:
+        raise OrderError("模拟卖出：请明确股数或持仓比例，全卖用 position_pct=1")
+    if act.get("amount") is not None or (qty is not None and int(qty) <= 0):
+        raise OrderError("模拟卖出：不按金额卖出，股数须大于零")
+    if pct is not None:
+        if not 0 < float(pct) <= 1:
+            raise OrderError("模拟卖出：持仓比例须大于零且不超过 1")
+        if qty is not None:
+            avail = next((p["sellable"] for p in snap["positions"] if p["symbol"] == quote["symbol"]), 0)
+            act["shares"] = min(int(qty), int(avail * float(pct)))
+            if act["shares"] <= 0:
+                raise OrderError("模拟卖出：按可卖持仓比例计算不足一股")
+
+
 def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id=None):
     if isinstance(dec, str):
         from .llm import parse_json
@@ -704,6 +738,8 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                         ap = plans_mod.get_active(acct, q["symbol"])
                         stop = ap[0]["stop_loss"] if ap else None
                 ab = dict(act, action=side)
+                if acct == "paper" and side == "sell":
+                    _paper_sell_terms(ab, q, snap)
                 denial_source = "risk"
                 size_quote = dict(q, ask1=max(q["ask1"], paper_price)) if paper_buy else q
                 n = size_and_check(acct, ab, size_quote, snap, cfg, watch_syms,
@@ -712,7 +748,7 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                 if ab.get("_sizing"):
                     r["sizing"] = ab["_sizing"]
                 if acct == "paper":
-                    price_type, limit_price = act.get("price_type", "market"), act.get("limit_price")
+                    price_type, limit_price = ab.get("price_type", "market"), ab.get("limit_price")
                     if paper_buy:
                         denial_source = "risk"
                         n = _paper_buy_size(act, n, q, paper_price, snap["equity"])
@@ -727,6 +763,9 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                         if _paper_buy_terms(act, q, cfg) != paper_price:
                             raise OrderError("模拟买入：定仓期间盘口已变化，等待新决策")
                         price_type, limit_price = "limit", paper_price
+                    else:
+                        # 定仓阶段也可能跨越收盘或报价有效期。
+                        _check_paper_sell_quote(ab, q)
                     denial_source = "execution"
                     t = broker.paper_execute(q["symbol"], side, n, quote=q, price_type=price_type,
                                              limit_price=limit_price, source="ai", decision_id=did,

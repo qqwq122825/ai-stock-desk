@@ -319,8 +319,9 @@ class Monitor(threading.Thread):
     def evaluate(self, cfg, quotes, watch, positions, syms):
         alerts = []
         # 1) 预设规则
+        paper_attempts = set()
         for a in self.rule_engine.evaluate(quotes, watch, positions, self.kline, lambda s: list(self.ticks[s])):
-            res = rules.run_action(a)
+            res = rules.run_action(a, paper_attempts=paper_attempts)
             r = a["rule"]
             db.run("INSERT INTO alerts(ts,source,rule_id,symbol,name,type,side,strength,message,price,action_result)"
                    " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -329,7 +330,7 @@ class Monitor(threading.Thread):
             alerts.append({"src": "规则#%d %s" % (r["id"], r["note"] or rules.RULE_TYPES[r["type"]]["label"]),
                            "name": a["name"], "symbol": a["symbol"], "price": a["price"], "pct": a["pct"],
                            "msg": a["message"] + (("；" + res) if res else ""),
-                           "wake": r["action"] == "notify_ai" or cfg["ai"]["llm_on_alert"]})
+                           "wake": not a.get("recheck") and (r["action"] == "notify_ai" or cfg["ai"]["llm_on_alert"])})
         # 2) 指标/盘口策略
         for s in syms:
             q = quotes.get(s)
@@ -354,7 +355,9 @@ class Monitor(threading.Thread):
                                "wake": cfg["ai"]["llm_on_alert"] and sig["side"] != "watch"
                                and sig["strength"] >= cfg["ai"]["llm_signal_min_strength"]})
         # 3) 持仓计划检查（止损/目标/移动止盈/时间止损/失效条件）
-        for t in plans.check_all(quotes, self.intel, self.kline, positions,
+        # 规则卖出已尝试（包括结果未知）时，本轮不再用旧持仓发起计划卖出。
+        remaining = [p for p in positions if p["account"] != "paper" or p["symbol"] not in paper_attempts]
+        for t in plans.check_all(quotes, self.intel, self.kline, remaining,
                                  paper_auto=cfg["plans"]["auto_stop_loss_paper"]):
             p, ps, res = t["plan"], t["position"], ""
             if t["auto_sell"]:
