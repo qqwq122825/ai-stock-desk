@@ -5,6 +5,7 @@
 import csv
 import json
 import logging
+import math
 import os
 import time
 
@@ -100,6 +101,20 @@ def daily_kline(sym, count=150):
             log.warning("日K获取失败 %s: %s", sym, e)
             return []
     return _kcache[key]
+
+
+def model_risk_limits(risk):
+    """只给模型解释单笔限额的零值约定，不写回配置，不产生买入许可。"""
+    limit = risk.get("max_order_value")
+    if type(limit) not in (int, float) or limit < 0 or (type(limit) is float and not math.isfinite(limit)):
+        note = "单笔金额上限缺失或无效，不得推定为不限额。"
+    elif limit == 0:
+        note = "max_order_value=0 仅表示未另设单笔金额上限，不代表买入通道关闭，也不代表允许买入。"
+    else:
+        note = "max_order_value 是每笔买入金额的额外上限（元），不是可用资金或目标金额。"
+    note += ("以本次结构化风控字段为准，不沿用历史决策或日志对限额的解释。"
+             "大盘、情绪或委员会的适用仓位上限为 0 仍禁止开仓和加仓；授权、资金和其余风控仍须满足。")
+    return dict(risk, max_order_value_note=note)
 
 
 def build_context(with_ticks=True, with_intel=True):
@@ -270,7 +285,7 @@ def build_context(with_ticks=True, with_intel=True):
         "recent_decisions": decisions,
         "rules": rl,
         "journal_recent": journal_recent(),
-        "risk_limits": cfg["risk"],
+        "risk_limits": model_risk_limits(cfg["risk"]),
         "fees": cfg["fees"],
         "ai_accounts": cfg["ai"]["accounts"],
     }

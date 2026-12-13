@@ -152,7 +152,7 @@ def build_dossier(sym, account="paper", intent="open"):
                                   for p in snap["positions"]],
                     "day_pnl_pct": snap["day_pnl_pct"]},
         "existing_plan": plan,
-        "risk_limits": load_config()["risk"], "lot": market.lot_rule(sym)[0],
+        "risk_limits": agent.model_risk_limits(load_config()["risk"]), "lot": market.lot_rule(sym)[0],
         "one_lot_cost": round(q["price"] * market.lot_rule(sym)[0], 2),
     }
 

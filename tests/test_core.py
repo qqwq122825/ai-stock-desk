@@ -1511,5 +1511,76 @@ class TestReviewAndHousekeeping(Base):
         self.assertEqual(len([f for f in os.listdir(housekeeping.BACKUP_DIR) if f.endswith(".zip")]), 7)
 
 
+class TestModelRiskLimits(Base):
+    """给 AI 的字段说明必须和执行层一致，旧文字不能成为授权或配置。"""
+
+    def test_context_and_dossier_explain_zero_without_rewriting_history_or_config(self):
+        from core import committee
+        from unittest.mock import patch
+        cfg = config.load_config()
+        cfg["risk"]["max_order_value"] = 0
+        before = json.dumps(cfg, sort_keys=True)
+        stale = "max_order_value=0，买入通道关闭"
+        db.run("INSERT INTO decisions(ts,market_view,payload,results) VALUES(?,?,?,?)",
+               (time.time(), stale, "{}", "{}"))
+        with patch.object(agent, "load_config", return_value=cfg), \
+                patch.object(committee, "load_config", return_value=cfg):
+            ctx = agent.build_context(with_ticks=False, with_intel=False)
+            dossier = committee.build_dossier("sz000001")
+        self.assertEqual(ctx["recent_decisions"][0]["market_view"], stale)
+        self.assertEqual(ctx["risk_limits"], dossier["risk_limits"])
+        limits = dict(ctx["risk_limits"])
+        note = limits.pop("max_order_value_note")
+        self.assertIn("未另设单笔金额上限", note)
+        self.assertIn("不代表买入通道关闭", note)
+        self.assertIn("不代表允许买入", note)
+        self.assertIn("仍禁止开仓和加仓", note)
+        self.assertEqual(limits, cfg["risk"])
+        self.assertEqual(before, json.dumps(cfg, sort_keys=True))
+
+    def test_positive_invalid_and_missing_are_not_unlimited(self):
+        for value in (1, 1500.0):
+            limits = agent.model_risk_limits({"max_order_value": value})
+            self.assertEqual(limits["max_order_value"], value)
+            self.assertIn("额外上限（元）", limits["max_order_value_note"])
+        for value in (None, False, True, "0", -1, float("nan"), float("inf")):
+            note = agent.model_risk_limits({"max_order_value": value})["max_order_value_note"]
+            self.assertIn("缺失或无效", note)
+        self.assertIn("缺失或无效", agent.model_risk_limits({})["max_order_value_note"])
+        self.assertIn("未另设", agent.model_risk_limits({"max_order_value": 0.0})["max_order_value_note"])
+
+    def test_model_message_contains_current_limits_after_stale_view_without_model_calls(self):
+        from core import llm, operations
+        from unittest.mock import patch
+        ctx = agent.build_context(with_ticks=False, with_intel=False)
+        ctx["recent_decisions"] = [{"market_view":"买入通道已关闭"}]
+        ctx["risk_limits"] = agent.model_risk_limits({"max_order_value": 0})
+        with patch.object(llm, "enabled", return_value=True), patch.object(llm, "_last_call", {}), \
+                patch.object(agent, "build_context", return_value=ctx), patch.object(operations, "success"), \
+                patch.object(llm, "chat", return_value='{"actions":[]}') as send, \
+                patch.object(agent, "apply_decision", return_value={}) as apply:
+            llm.decide(trigger="fixture")
+        message = send.call_args.args[0][-1]["content"]
+        self.assertLess(message.index("买入通道已关闭"), message.index("未另设单笔金额上限"))
+        self.assertEqual(apply.call_args.args[0], {"actions":[]})
+
+    def test_calculation_unchanged_and_other_zero_limits_still_block(self):
+        cfg = config.load_config()
+        q = fake_quote("sz000001", price=10, ask1=10)
+        snap = dict(today_trades=0, positions=[], day_pnl_pct=0, equity=10000, cash=10000, market_value=0)
+
+        def calculate(regime=.8, cap=.4):
+            return agent.size_and_check("paper", dict(action="buy", shares=300), q, snap,
+                                        cfg, [], regime, cap, 9.5)
+        for limit, expected in ((0, 300), (1500, 100)):
+            cfg["risk"]["max_order_value"] = limit
+            self.assertEqual(calculate(), expected)
+            with self.assertRaises(broker.OrderError):
+                calculate(regime=0)
+            with self.assertRaises(broker.OrderError):
+                calculate(cap=0)
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM trades")["n"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
