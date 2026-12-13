@@ -22,15 +22,24 @@ const quotes=[['样例指数甲',3421.19,1.13],['样例指数乙',8765.43,-1.82]
 const steps=[['盘前简报','09:00'],['AI 巡检决策','交易时段每 10 分钟'],['盯盘 · 止损止盈','交易时段每 3 秒'],['收盘选股 + 委员会','15:05']].map(([name,when])=>({name,when,state:'wait',note:'等待交易时段'}))
 const stocks=[
   ['星河样本','智能制造',9.1],['远航样本','通用设备',8.8],['云帆样本','通信设备',8.3],['晨光样本','半导体',8.0],['澄海样本','新能源',7.7],['云杉样本','软件服务',7.4]
-].map(([name,industry,score],i)=>({name,industry,score,rank:i+1,symbol:'FIX-'+(i+1),reasons:['行业相对强度','成交量变化']}))
+].map(([name,industry,score],i)=>({name,industry,score,rank:i+1,symbol:i===0?'sh600694':'FIX-'+(i+1),reasons:['行业相对强度','成交量变化']}))
 const reviewRows=['approved','error','error','rejected','rejected'].map((status,i)=>({...stocks[i],status,account:'paper',id:20-i,decision:i===3?'wait':null}))
 const recovery={account:'paper',state:'waiting',monitor_running:true,day:'20261201',
   next_check_at:Date.parse('2026-12-01T16:31:00+08:00')/1000,probe_code:402,
   batch:{planned:10,completed:5,approved:1,wait:2,rejected:2,causes:['market']}}
+const library=await readFile(new URL('../../web/echarts.min.js',import.meta.url))
+const ticker={name:'星河样本',symbol:'sh600694',price:15.36,prev_close:14.7,open:14.82,high:15.45,low:14.63,pct:4.49,time:'20261211161445',
+  bids:Array.from({length:5},(_,i)=>[15.36-i/100,127+i]),asks:Array.from({length:5},(_,i)=>[15.37+i/100,73+i])}
+const bars=Array.from({length:120},(_,i)=>{
+  const t=new Date(Date.UTC(2026,11,11-119+i)).toISOString().slice(0,10),o=12+i/40+Math.sin(i/7),c=o+Math.sin(i*2)/3
+  return {t,o,c,h:Math.max(o,c)+.13,l:Math.min(o,c)-.1,v:140000+80000*Math.sin(i/3)}
+}).filter(b=>new Date(b.t).getUTCDay()%6!==0)
+const averages=n=>bars.map((_,i)=>i<n-1?null:bars.slice(i+1-n,i+1).reduce((t,b)=>t+b.c,0)/n)
 let scenario='data';const requests=[], errors=[]
 const srv=http.createServer((req,res)=>{
   const url=new URL(req.url,'http://127.0.0.1'), n=url.pathname==='/v2/'?'index.html':url.pathname.startsWith('/v2/')?url.pathname.substring(4):''
   if(assets.has(n)){res.writeHead(200,{'Content-Type':mime[n]+'; charset=utf-8','Cache-Control':'no-store'});res.end(assets.get(n));return}
+  if(url.pathname==='/echarts.min.js'){res.writeHead(200,{'Content-Type':'text/javascript'});res.end(library);return}
   if(url.pathname==='/favicon.ico'){res.writeHead(204);res.end();return}
   requests.push([req.method,req.url]);const a=url.searchParams.get('account')
   let data
@@ -42,6 +51,9 @@ const srv=http.createServer((req,res)=>{
     recovery:scenario==='recovery'&&a==='paper'?recovery:null}
   else if(url.pathname==='/api/overview')data={accounts:{paper,live},indexes:['data','recovery'].includes(scenario)?quotes:[]}
   else if(url.pathname==='/api/equity')data=a==='paper'?[100000,99800,100200,100150,100600,100450,101200,101400,101290,101750,101680,101090,100150,100415,100714,100200,101000,100900,101200,101450,101300,101610,102020,102400,102345.67].map((equity,i)=>({ts:Date.parse('2026-11-30T15:00:00+08:00')/1000-(24-i)*1800,equity})):[]
+  else if(url.pathname==='/api/watchlist')data=[{symbol:ticker.symbol,name:ticker.name,quote:ticker},{symbol:'sz000001',name:'远航样本'}]
+  else if(url.pathname==='/api/stock/sh600694')data={symbol:ticker.symbol,quote:ticker,kline:bars,ma5:averages(5),ma10:averages(10),ma20:averages(20)}
+  else if(url.pathname==='/api/stock/sz000001')data={symbol:'sz000001',quote:null,kline:[]}
   else if(url.pathname==='/api/screen')data={latest:{account:a,ts:'12-01 15:08',candidates:stocks}}
   else if(url.pathname==='/api/recovery/history'){
     const totals={planned:30,completed:5,approved:1,wait:2,rejected:2,pending:25}
@@ -192,8 +204,28 @@ try{
     await layout(1440,900);await bounds();await snap('batch-desktop')
     await js("document.querySelector('.batches .toggle').click()")
     await snap('outcomes-desktop')
+    assert(!requests.some(([,p])=>p.startsWith('/api/stock/')||p==='/api/watchlist'))
+    await js("document.querySelector('a[href=\"#paper/screen\"]').click()")
+    await until("document.querySelector('.quote-link')")
+    await js("document.querySelector('.quote-link').click()")
+    await until("document.querySelector('.plot canvas') && document.querySelectorAll('.level').length===11")
+    assert.match(await js("document.querySelector('.chart-card').innerText"),/2026-12-11 16:14:45/)
+    await bounds();await snap('market-desktop')
+    for(const i of [2,3,1]){
+      await js("document.querySelector('.periods:last-of-type button:nth-child("+i+")').click()")
+      await until("document.querySelector('.plot canvas') && document.querySelector('.periods:last-of-type button:nth-child("+i+")').ariaPressed==='true'")
+    }
+    assert.equal(requests.filter(([,p])=>p.startsWith('/api/stock/')).length,1)
+    await layout(390,844);await bounds();await snap('market-mobile')
+    await js("document.querySelector('.periods button:nth-child(2)').click()")
+    await until("document.querySelector('.plot canvas') && document.querySelector('.periods button:nth-child(2)').ariaPressed==='true'")
+    assert.equal(requests.filter(([,p])=>p.includes('period=week')).length,1)
+    await js("document.querySelector('.ticker-list a:last-child').click()")
+    await until("document.querySelector('.chart-card')?.innerText.includes('暂时没有可用')")
+    assert.equal(await js("document.querySelectorAll('.plot canvas,.level').length"),0)
+    await bounds()
   }
-  assert.deepEqual(errors,[]);assert(requests.every(([method,u])=>method==='GET' && ['/api/status','/api/autopilot','/api/overview','/api/equity','/api/committee','/api/committee/outcomes','/api/screen','/api/recovery/history','/api/recovery/status'].includes(u.split('?')[0])))
+  assert.deepEqual(errors,[]);assert(requests.every(([method,u])=>method==='GET' && ['/api/status','/api/autopilot','/api/overview','/api/equity','/api/committee','/api/committee/outcomes','/api/screen','/api/recovery/history','/api/recovery/status','/api/watchlist','/api/stock/sh600694','/api/stock/sz000001'].includes(u.split('?')[0])))
   // Resizing and reading quote chips must not add API traffic.
   const reads=mode==='before'?1:4
   for(const endpoint of ['/api/status','/api/autopilot','/api/overview'])assert.equal(requests.filter(([,u])=>u.split('?')[0]===endpoint).length,reads,endpoint)

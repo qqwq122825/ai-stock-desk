@@ -1,4 +1,5 @@
 """技术指标（纯 Python）。"""
+from datetime import date
 
 
 def sma(vals, n):
@@ -112,9 +113,19 @@ def boll(closes, n=20, k=2):
 
 
 def merge_live(kline, quote, today):
-    """把实时价并入日K：最后一根是今天则替换收盘/高低，否则追加。"""
+    """只合并当日有实际成交的报价；休市旧快照不能生成今天的日线。"""
     kl = [dict(b) for b in kline]
-    if not quote or quote.get("price", 0) <= 0:
+    if (not quote or quote.get("date") != today or quote.get("suspended")
+            or not isinstance(today, str) or quote.get("price", 0) <= 0
+            or not (quote.get("volume") or 0) > 0):
+        return kl
+    try:
+        day = date.fromisoformat(today)
+    except ValueError:
+        return kl
+    stamp = quote.get("time")
+    if (day.isoformat() != today or day.weekday() >= 5
+            or (stamp and not str(stamp).startswith(today.replace("-", "")))):
         return kl
     bar = {"t": today, "o": quote["open"] or quote["price"], "c": quote["price"],
            "h": max(quote["high"], quote["price"]), "l": min(quote["low"] or quote["price"], quote["price"]),

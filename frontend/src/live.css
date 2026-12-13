@@ -193,3 +193,10 @@ html.cockpit-document {background:#070d1c; color-scheme:dark}
   .live-shell .desk-controls .account-switch a,.live-shell .desk-tool{font-size:12px;padding:5px 8px}
   .live-shell .desk-controls{gap:5px}
 }
+.live-shell .quote-link{display:inline-block;font-size:12px;margin-left:4px;text-decoration:none;padding:3px 6px;border:1px solid var(--desk-edge);border-radius:5px}
+.live-shell .quote-link:hover{background:var(--desk-field)}
+@media(min-width:861px) and (max-width:1120px){
+  .live-shell .desk-bar{display:grid;grid-template-columns:auto 1fr;gap:5px 16px}
+  .live-shell .desk-controls{grid-area:1/2;justify-self:end}
+  .live-shell .live-nav{grid-area:2/1/3/3}
+}

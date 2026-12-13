@@ -1,4 +1,5 @@
 /** Adapter for the existing authenticated Python app. */
+import {isSymbol,stockData,periods} from './market.js'
 import {readUsageSummary} from './usage.js'
 export const denialLabels = Object.freeze({
   authorization:'账户未授权', confidence:'置信度不足', review:'审核门槛', entry:'超过入场价上限',
@@ -235,6 +236,16 @@ export function createLiveApi(fetchFn=(...a)=>fetch(...a), token=()=>{try{return
         return {latest:screen.latest,reviews:rs,recovery:plan}
       }
       throw new Error('未知页面')
+    },
+    async watchlist(s){
+      const rows=list(await request('/api/watchlist',s))
+      return rows.filter(r=>isSymbol(r?.symbol)).map(r=>({symbol:r.symbol,name:r.name,
+        quote:r.quote?.symbol===r.symbol?r.quote:null}))
+    },
+    async market(symbol,period,s){
+      if(!isSymbol(symbol) || !Object.hasOwn(periods,period)) throw new Error('股票代码或周期不正确')
+      const raw=await request('/api/stock/'+symbol+'?period='+period+'&count=120',s)
+      return stockData(raw,symbol,period)
     },
     async detail(a,id,symbol,s){
       checkAccount(a); if(!validId(id)) throw new Error('无效会议编号')

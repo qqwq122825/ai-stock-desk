@@ -3,6 +3,7 @@ import {ref, computed, watch, onMounted, onBeforeUnmount} from 'vue'
 import {liveApi,canRetry,createRetryGate,mergedReviews,newestBySymbol,reviewState,isActive} from '../live-api.js'
 import {createReadResource} from '../resource.js'
 import ReviewStatus from './ReviewStatus.vue'
+import {isSymbol} from '../market.js'
 import LiveDetails from './LiveDetails.vue'
 import CockpitHero from './CockpitHero.vue'
 import BatchHistory from './BatchHistory.vue'
@@ -113,7 +114,7 @@ onBeforeUnmount(()=>{alive=false;stopRead?.();clearInterval(timer);cancel();post
         <thead><tr><th>{{page==='screen'?'排名':'会议'}}</th><th>股票</th><th>{{page==='screen'?'得分':'最近时间'}}</th><th>审核状态</th><th class="action">操作</th></tr></thead>
         <tbody><template v-for="item in shown" :key="item.symbol"><tr :class="{selected:expanded===item.symbol}">
           <td class="rank">{{page==='screen'?originalRank.get(item.symbol):'#'+item.id}}</td>
-          <td><strong>{{item.name || item.symbol}}</strong><small class="symbol">{{item.symbol}} {{item.industry}}</small><div v-if="page==='screen'" class="stock-reasons">{{item.reasons?.slice(0,3).join(' · ')}}</div></td>
+          <td><strong>{{item.name || item.symbol}}</strong> <a v-if="isSymbol(item.symbol)" class="link quote-link" :href="'#'+account+'/market/'+item.symbol" :aria-label="'查看 '+(item.name || item.symbol)+' 行情'">行情</a><small class="symbol">{{item.symbol}} {{item.industry}}</small><div v-if="page==='screen'" class="stock-reasons">{{item.reasons?.slice(0,3).join(' · ')}}</div></td>
           <td class="small-cut">{{page==='screen'?(item.score ?? '—'):(item.ts_str || '刚刚提交')}}</td>
           <td><ReviewStatus v-if="latest.has(item.symbol)" :status="reviewState(latest.get(item.symbol))"/><span v-else class="pill muted">未见近期审核</span><small v-if="queuedForBatch(item.symbol)" class="symbol" title="该账户、该批次的检查点尚未完成这只股票；探测成功才会继续。">本批待恢复</small><small v-if="latest.get(item.symbol)?.watch?.status==='active' && latest.get(item.symbol).watch.entry!=null" class="symbol">观察价 {{latest.get(item.symbol).watch.entry}}</small></td>
           <td class="action"><div class="live-actions"><button v-if="canRetry(account,latest.get(item.symbol))" type="button" class="reload" :disabled="!!error || loading || feesPending.has(latest.get(item.symbol).id) || uncertain.has(latest.get(item.symbol).id)" @click.stop="retry(latest.get(item.symbol))">{{feesPending.has(latest.get(item.symbol).id)?'提交中…':'重试审核'}}</button>
@@ -124,8 +125,8 @@ onBeforeUnmount(()=>{alive=false;stopRead?.();clearInterval(timer);cancel();post
     </template>
     <template v-if="value && page==='holdings'">
       <div class="metrics"><div><span>总资产</span><b>{{money(value.snapshot.equity)}}</b></div><div><span>持仓市值</span><b>{{money(value.snapshot.market_value)}}</b></div><div><span>累计盈亏</span><b>{{money(value.snapshot.total_pnl)}}</b></div></div>
-      <h3 class="table-title">当前持仓</h3><div v-if="value.snapshot.positions.length" class="table-wrap"><table><thead><tr><th>股票</th><th>持股 / 可卖</th><th>现价 / 成本</th><th>浮动盈亏</th></tr></thead><tbody><tr v-for="p in value.snapshot.positions" :key="p.symbol"><td>{{p.name}}<small class="symbol">{{p.symbol}}</small></td><td>{{p.shares}} / {{p.sellable}}</td><td>{{money(p.price)}} / {{money(p.avg_cost)}}</td><td>{{money(p.pnl)}}</td></tr></tbody></table></div><p v-else class="notice">当前账户为空仓。</p>
-      <h3 class="table-title">最近成交</h3><div v-if="value.trades.length" class="table-wrap"><table><thead><tr><th>日期时间</th><th>股票</th><th>方向</th><th>股数</th><th>成交价</th><th>费用</th></tr></thead><tbody><tr v-for="t in value.trades" :key="t.id"><td>{{t.ts_str}}</td><td>{{t.name}}<small class="symbol">{{t.symbol}}</small></td><td>{{({buy:'买入',sell:'卖出'})[t.side] || t.side}}</td><td>{{t.shares}}</td><td>{{money(t.price)}}</td><td>{{money(t.fee)}}</td></tr></tbody></table></div><p v-else class="notice">当前账户没有成交记录。</p>
+      <h3 class="table-title">当前持仓</h3><div v-if="value.snapshot.positions.length" class="table-wrap"><table><thead><tr><th>股票</th><th>持股 / 可卖</th><th>现价 / 成本</th><th>浮动盈亏</th></tr></thead><tbody><tr v-for="p in value.snapshot.positions" :key="p.symbol"><td>{{p.name}} <a v-if="isSymbol(p.symbol)" class="link quote-link" :href="'#'+account+'/market/'+p.symbol" :aria-label="'查看 '+(p.name || p.symbol)+' 行情'">行情</a><small class="symbol">{{p.symbol}}</small></td><td>{{p.shares}} / {{p.sellable}}</td><td>{{money(p.price)}} / {{money(p.avg_cost)}}</td><td>{{money(p.pnl)}}</td></tr></tbody></table></div><p v-else class="notice">当前账户为空仓。</p>
+      <h3 class="table-title">最近成交</h3><div v-if="value.trades.length" class="table-wrap"><table><thead><tr><th>日期时间</th><th>股票</th><th>方向</th><th>股数</th><th>成交价</th><th>费用</th></tr></thead><tbody><tr v-for="t in value.trades" :key="t.id"><td>{{t.ts_str}}</td><td>{{t.name}} <a v-if="isSymbol(t.symbol)" class="link quote-link" :href="'#'+account+'/market/'+t.symbol" :aria-label="'查看 '+(t.name || t.symbol)+' 行情'">行情</a><small class="symbol">{{t.symbol}}</small></td><td>{{({buy:'买入',sell:'卖出'})[t.side] || t.side}}</td><td>{{t.shares}}</td><td>{{money(t.price)}}</td><td>{{money(t.fee)}}</td></tr></tbody></table></div><p v-else class="notice">当前账户没有成交记录。</p>
     </template>
   </section>
 </template>
