@@ -46,6 +46,7 @@ def run_daily_close(progress=None, force=False, accounts=None, checkpoint=None, 
         # 恢复沿用原账户名单，但必须仍在当前授权内；绝不新增账户。
         accts = [a for a in checkpoint["account_order"] if a in cfg["ai"]["accounts"] and a in accts]
     out = {"accounts": {}, "approved": [], "reviewed": []}
+    batch = committee.ReviewBatch() if checkpoint is not None else None
     for a in accts:
         if a == "live":
             acc = db.one("SELECT cash FROM accounts WHERE id='live'") or {}
@@ -54,7 +55,7 @@ def run_daily_close(progress=None, force=False, accounts=None, checkpoint=None, 
                 continue
         try:
             cp = checkpoint["accounts"].setdefault(a, {}) if checkpoint is not None else None
-            r = _close_one(a, progress, checkpoint=cp, save_checkpoint=save)
+            r = _close_one(a, progress, checkpoint=cp, save_checkpoint=save, batch=batch)
         except CheckpointError:
             raise
         except Exception as e:
@@ -107,7 +108,7 @@ def _screen_with_retry(account, say):
             time.sleep(wait)
 
 
-def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None):
+def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, batch=None):
     say = progress or (lambda m: log.info(m))
     save = _saver(save_checkpoint)
     cp = checkpoint
@@ -163,6 +164,7 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None):
             cp.update(picked=picked, skipped=skipped, results={})
             save()  # 固定候选后才发模型请求；重试不会补位扩展到新的候选
     summary["skipped"] = skipped
+    summary["failure_kinds"] = {}
 
     def review(c):
         if cp is not None:
@@ -186,7 +188,8 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None):
                 result = db.jloads(finished["final"], {})
                 return c, dict(result, run_id=finished["id"], status=finished["status"])
         say("委员会审核 %s %s（选股第%d名 %.1f分）…" % (c["name"], c["symbol"], c["rank"], c["score"]))
-        return c, committee.run_builtin(c["symbol"], account, "open", trigger="每日收盘自动")
+        options = {"batch": batch} if batch is not None else {}
+        return c, committee.run_builtin(c["symbol"], account, "open", trigger="每日收盘自动", **options)
     from concurrent.futures import ThreadPoolExecutor, as_completed
     par = max(1, int(cfg["screener"].get("committee_parallel", 3)))
     with ThreadPoolExecutor(max_workers=par) as ex:
@@ -198,6 +201,7 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None):
                 try:
                     _, r = fu.result()
                     if r.get("status") not in ("approved", "rejected"):
+                        summary["failure_kinds"][c["symbol"]] = "other"
                         summary["errors"].append("%s: %s" % (c["symbol"], r.get("summary", "委员会调用失败")))
                         continue
                     if cp is not None:
@@ -215,7 +219,13 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None):
                         summary["rejected"].append(dict(item, why="；".join(r.get("gate_notes", []))
                                                         or r.get("summary", "")[:80]))
                 except Exception as e:
-                    log.exception("委员会失败 %s", c["symbol"])
+                    if isinstance(e, (committee.BalanceUnavailable, committee.MarketDataUnavailable)):
+                        kind = "balance" if isinstance(e, committee.BalanceUnavailable) else "market"
+                        log.warning("收盘审核暂停 %s: %s", c["symbol"], e)
+                    else:
+                        kind = "other"
+                        log.exception("委员会失败 %s", c["symbol"])
+                    summary["failure_kinds"][c["symbol"]] = kind
                     summary["errors"].append("%s: %s" % (c["symbol"], e))
                 if cp is not None:
                     save()
@@ -238,7 +248,7 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None):
     if summary["rejected"]:
         lines.append("❌ 未通过：" + "；".join("%s（%s）" % (a["name"], a["why"][:40]) for a in summary["rejected"]))
     if summary["errors"]:
-        lines.append("⚠️ 审核未完成：%d只调用失败，不能当作投研否决或没有候选；保留成功结果等待恢复。" % len(summary["errors"]))
+        lines.append("⚠️ 审核未完成：%d只失败或尚未启动，不能当作投研否决或没有候选；保留成功结果等待恢复。" % len(summary["errors"]))
     elif not summary["reviewed"]:
         lines.append("今天没有送审（%s）" % (cold if regime.get("position_cap", 1) <= 0 else
                                        "内置大模型未启用" if not llm.enabled() else "候选都已持有或已有结论"))

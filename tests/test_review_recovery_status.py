@@ -59,6 +59,23 @@ class RecoveryStatus(unittest.TestCase):
         self.assertIn("402",self.snap()["label"])
         self.assertIsNone(self.snap()["next_check_at"])
 
+    def test_dashboard_counts_only_unique_finalized_symbols_for_current_account(self):
+        part = self.cp["checkpoint"]["accounts"]["paper"]
+        part["picked"] += [{"symbol": s} for s in ("sh600002", "sh600003", "sh600003")]
+        part["results"].update(sh600002={"status":"rejected","decision":"wait"},
+                               sh600003={"status":"rejected","decision":"pass"})
+        part["summary"] = {"failure_kinds":{"sh600001":"market", "sh600010":"balance"}}
+        self.cp["probe_code"] = 402
+        self.save()
+        with patch("core.autopilot.status", return_value={}), patch.object(llm, "test_connection") as model:
+            plan = app.api_autopilot({"account":"paper"}, {})["recovery"]
+            self.assertEqual(plan["batch"], dict(planned=4, completed=3, approved=1, wait=1,
+                                                  rejected=1, causes=["market"]))
+            self.assertEqual(plan["probe_code"], 402)
+            self.assertNotIn("PRIVATE_FIXTURE", json.dumps(plan))
+            self.assertNotIn("batch", self.snap("live"))
+            model.assert_not_called()
+
     def test_current_day_only_and_legacy_marker_never_promises_a_retry(self):
         self.save();self.clock+=datetime.timedelta(days=1)
         self.assertEqual((self.snap()["state"],self.snap()["next_check_at"]),("idle",None))

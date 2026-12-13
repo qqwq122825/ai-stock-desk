@@ -1,12 +1,13 @@
 <script setup>
 import {computed} from 'vue'
-import {pilotStatus} from '../performance.js'
+import {closeProgress,pilotStatus} from '../performance.js'
 import EquityChart from './EquityChart.vue'
 const props=defineProps({data:{type:Object,required:true},account:{type:String,required:true},stale:Boolean})
 const paper=computed(()=>props.account==='paper')
 const snap=computed(()=>props.data.snapshot)
 const auto=computed(()=>props.data.auto)
 const sys=computed(()=>props.data.system)
+const review=computed(()=>closeProgress(auto.value.recovery,props.account,props.stale))
 const status=computed(()=>pilotStatus(auto.value,sys.value,props.account,props.stale))
 const weight=computed(()=>snap.value.equity>0 && Number.isFinite(snap.value.market_value)?100*snap.value.market_value/snap.value.equity:null)
 const fmt=(n,d=2,sign=false)=>Number.isFinite(n)?(sign&&n>0?'+':'')+n.toLocaleString('zh-CN',{minimumFractionDigits:d,maximumFractionDigits:d}):'—'
@@ -47,6 +48,14 @@ const issues=computed(()=>Object.values(sys.value.operations||{}).filter(x=>x?.o
         <div><small>可用资金</small>{{fmt(snap.cash)}}</div>
       </div>
     </section>
+    <section v-if="review" class="batch" aria-label="收盘审核进度">
+      <div>
+        <strong>{{review.title}}</strong>
+        <span>{{review.detail}}</span>
+        <small v-if="review.hint">{{review.hint}}</small>
+      </div>
+      <a :href="'#'+account+'/screen'">查看候选 →</a>
+    </section>
     <div class="analysis">
       <EquityChart :key="account" :account="account"/>
       <section class="panel activity">
@@ -54,7 +63,7 @@ const issues=computed(()=>Object.values(sys.value.operations||{}).filter(x=>x?.o
         <p>{{sys.session||'时段未知'}} · {{auto.steps.find(x=>x.name==='AI 巡检决策')?.when||'无巡检计划信息'}}</p>
         <div class="counts">
           <a :href="'/?tools='+account+'#feed'">全局决策<b>{{fmt(auto.today.decisions,0)}}</b></a>
-          <a :href="'#'+account+'/reviews'">审核 / 通过<b>{{fmt(auto.today.committee,0)}} / {{fmt(auto.today.approved,0)}}</b></a>
+          <a :href="'#'+account+'/reviews'">会议 / 通过<b>{{fmt(auto.today.committee,0)}} / {{fmt(auto.today.approved,0)}}</b></a>
           <a :href="'#'+account+'/holdings'">本盘成交<b>{{fmt(snap.today_trades,0)}}</b></a>
         </div>
         <div class="between"><h2>当前持仓</h2><a :href="'#'+account+'/holdings'">成交明细 →</a></div>

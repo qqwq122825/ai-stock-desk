@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {performanceOf,pilotStatus} from '../src/performance.js'
+import {performanceOf,pilotStatus,closeProgress} from '../src/performance.js'
 import {createLiveApi} from '../src/live-api.js'
 import {readFileSync} from 'node:fs'
 import {runInNewContext} from 'node:vm'
@@ -57,4 +57,22 @@ test('正式首页与收藏的驾驶舱进入 Vue，保留指定盘别工具及�
   assert.equal(start('#orders','?tools=live'),null)
   assert.equal(start('#cockpit','?tools=paper'),null)
   assert.equal(start('#settings'),null)
+})
+
+test('收盘进度区分等待、未完成、行情和 402；跨账户、过期快照不提示排程',()=>{
+  const p={account:'paper',day:'20261201',state:'waiting',monitor_running:true,probe_code:402,
+    next_check_at:Date.parse('2026-12-01T16:31:00+08:00')/1000,
+    batch:{planned:10,completed:5,approved:1,wait:2,rejected:2,causes:['market']}}
+  const current=closeProgress(p,'paper')
+  assert.equal(current.detail,'通过 1 · 等待 2 · 未通过 2 · 未完成 5')
+  assert.match(current.hint,/日 K.*402.*16:31/)
+  assert.equal(closeProgress(p,'live'),null)
+  assert.equal(closeProgress(null,'paper'),null)
+  assert.doesNotMatch(closeProgress(p,'paper',true).hint,/16:31/)
+  for (const change of [{day:'20261202'},{state:'exhausted'},{monitor_running:false}])
+    assert.doesNotMatch(closeProgress({...p,...change},'paper').hint,/16:31/)
+  p.batch.completed=6
+  assert.equal(closeProgress(p,'paper'),null)
+  p.batch={planned:0,completed:0,approved:0,wait:0,rejected:0,no_position:true}
+  assert.match(closeProgress(p,'paper').detail,/仓位上限为零/)
 })

@@ -24,6 +24,9 @@ const stocks=[
   ['星河样本','智能制造',9.1],['远航样本','通用设备',8.8],['云帆样本','通信设备',8.3],['晨光样本','半导体',8.0],['澄海样本','新能源',7.7],['云杉样本','软件服务',7.4]
 ].map(([name,industry,score],i)=>({name,industry,score,rank:i+1,symbol:'FIX-'+(i+1),reasons:['行业相对强度','成交量变化']}))
 const reviewRows=['approved','error','error','rejected','rejected'].map((status,i)=>({...stocks[i],status,account:'paper',id:20-i,decision:i===3?'wait':null}))
+const recovery={account:'paper',state:'waiting',monitor_running:true,day:'20261201',
+  next_check_at:Date.parse('2026-12-01T16:31:00+08:00')/1000,probe_code:402,
+  batch:{planned:10,completed:5,approved:1,wait:2,rejected:2,causes:['market']}}
 let scenario='data';const requests=[], errors=[]
 const srv=http.createServer((req,res)=>{
   const url=new URL(req.url,'http://127.0.0.1'), n=url.pathname==='/v2/'?'index.html':url.pathname.startsWith('/v2/')?url.pathname.substring(4):''
@@ -32,9 +35,12 @@ const srv=http.createServer((req,res)=>{
   requests.push([req.method,req.url]);const a=url.searchParams.get('account')
   let data
   if(req.method!=='GET'){res.writeHead(405);res.end();return}
-  if(url.pathname==='/api/status')data={now:'2026-12-01 08:45:00',session:'盘前',last_loop:Date.parse('2026-12-01T08:45:00+08:00')/1000,started_at:1780000000,monitor:scenario==='offline'?'未运行':'运行中'}
-  else if(url.pathname==='/api/autopilot'&&['live','paper'].includes(a))data={ai_accounts:['paper'],llm_enabled:true,market_open:false,trading_day:true,phase_note:'9:30 开盘后开始',today:{committee:0,approved:0,decisions:0},steps}
-  else if(url.pathname==='/api/overview')data={accounts:{paper,live},indexes:scenario==='data'?quotes:[]}
+  if(url.pathname==='/api/status')data={now:scenario==='recovery'?'2026-12-01 16:15:00':'2026-12-01 08:45:00',session:scenario==='recovery'?'收盘':'盘前',
+    last_loop:Date.parse(scenario==='recovery'?'2026-12-01T16:15:00+08:00':'2026-12-01T08:45:00+08:00')/1000,started_at:1780000000,monitor:scenario==='offline'?'未运行':'运行中'}
+  else if(url.pathname==='/api/autopilot'&&['live','paper'].includes(a))data={ai_accounts:['paper'],llm_enabled:true,market_open:false,trading_day:true,phase_note:scenario==='recovery'?'今天已收盘':'9:30 开盘后开始',
+    today:scenario==='recovery'?{committee:6,approved:1,decisions:0}:{committee:0,approved:0,decisions:0},steps,
+    recovery:scenario==='recovery'&&a==='paper'?recovery:null}
+  else if(url.pathname==='/api/overview')data={accounts:{paper,live},indexes:['data','recovery'].includes(scenario)?quotes:[]}
   else if(url.pathname==='/api/equity')data=a==='paper'?[100000,99800,100200,100150,100600,100450,101200,101400,101290,101750,101680,101090,100150,100415,100714,100200,101000,100900,101200,101450,101300,101610,102020,102400,102345.67].map((equity,i)=>({ts:Date.parse('2026-11-30T15:00:00+08:00')/1000-(24-i)*1800,equity})):[]
   else if(url.pathname==='/api/screen')data={latest:{account:a,ts:'12-01 15:08',candidates:stocks}}
   else if(url.pathname==='/api/committee')data=reviewRows
@@ -110,9 +116,14 @@ try{
     await snap('mobile-live');scenario='offline'
     await js("document.querySelector('a[href=\"#paper/home\"]').click()");await until("document.querySelector('.ck-flag')?.textContent==='监控未启动'")
     assert(!await js("document.querySelector('.ck-flag').textContent.includes('自动驾驶 · 开')"))
-    scenario='data';await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'no-preference'}]});await call('Page.reload')
+    scenario='recovery';await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'no-preference'}]});await call('Page.reload')
     await until("document.querySelector('.indices')")
     assert.equal(await js("document.querySelectorAll('.ck-quote').length"),4)
+    await until("document.querySelector('.batch')?.innerText.includes('16:31')")
+    const batch=await js("document.querySelector('.batch').innerText")
+    for(const piece of ['已完成 5 / 10','通过 1','等待 2','未通过 2','未完成 5','402','日 K']) assert(batch.includes(piece))
+    await bounds();await snap('recovery-mobile')
+    await layout(1440,900);await bounds();await snap('recovery-desktop')
   }
   if(mode==='after'){
     await layout(1440,900);await js("document.querySelector('a[href=\"#paper/screen\"]').click()")

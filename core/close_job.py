@@ -7,13 +7,13 @@ import os
 import re
 import threading
 
-from . import config, daily, llm, market, notify
+from . import committee, config, daily, llm, market, notify
 from .config import DATA_DIR, load_config
 
 log = logging.getLogger("close_job")
 RETRY_SECONDS = 600
 MAX_ATTEMPTS = 3                    # 初次 + 最多两次实际恢复
-MAX_PROBES = 6                      # 每次只探测一个委员会模型，最多32输出token
+MAX_PROBES = 6                      # 每轮至多短测一个委员会模型，行情不可用时不测模型
 _lock = threading.Lock()
 
 
@@ -79,6 +79,51 @@ def _plan_authorized(st, cfg):
     return any(a in permitted and (plan is None or a in plan) for a in ("paper", "live"))
 
 
+def _symbols(part):
+    return list(dict.fromkeys(x["symbol"] for x in part.get("picked", [])
+                if isinstance(x, dict) and isinstance(x.get("symbol"), str)
+                and re.fullmatch(r"(?:sh|sz|bj)[0-9]{6}", x["symbol"])))
+
+
+def _market_targets(st, cfg):
+    """只复查本日、本批、仍获授权且上次确实缺行情的未完成股票。"""
+    cp = st["checkpoint"]
+    for account in cp.get("account_order", []):
+        if account not in ("paper", "live") or account not in cfg["ai"]["accounts"]:
+            continue
+        part = cp.get("accounts", {}).get(account, {})
+        if part.get("complete"):
+            continue
+        failures = part.get("summary", {}).get("failure_kinds", {})
+        for sym in _symbols(part):
+            if sym not in part.get("results", {}) and failures.get(sym) == "market":
+                yield sym
+
+
+def _batch_counts(part):
+    symbols, pending = _symbols(part), []
+    results = part.get("results", {})
+    counts = dict(planned=len(symbols), completed=0, approved=0, wait=0, rejected=0)
+    for sym in symbols:
+        row = results.get(sym)
+        if not isinstance(row, dict) or row.get("status") not in ("approved", "rejected"):
+            pending.append(sym)
+            continue
+        counts["completed"] += 1
+        if row["status"] == "approved":
+            counts["approved"] += 1
+        elif row.get("decision") == "wait":
+            counts["wait"] += 1
+        else:
+            counts["rejected"] += 1
+    failures = part.get("summary", {}).get("failure_kinds", {})
+    counts["causes"] = sorted({failures.get(s) for s in pending
+                               if failures.get(s) in ("balance", "market", "other")})
+    if not symbols and (part.get("screen") or {}).get("regime", {}).get("position_cap") == 0:
+        counts["no_position"] = True
+    return counts, pending
+
+
 def recovery_status(monitor, account):
     """Snapshot only: no timer, quotes, model/SQL call, retries or notification on GET."""
     if account not in ("paper", "live"):
@@ -108,10 +153,11 @@ def recovery_status(monitor, account):
             out["screen_id"] = sid if type(sid) is int and sid > 0 else None
             if not isinstance(picked, list) or not isinstance(results, dict):
                 raise ValueError("invalid account checkpoint")
-            out.update(attempts=st["attempts"], probes=st["probes"],
-                       pending_symbols=list(dict.fromkeys(x["symbol"] for x in picked
-                           if isinstance(x, dict) and isinstance(x.get("symbol"), str)
-                           and re.fullmatch(r"(?:sh|sz|bj)[0-9]{6}", x["symbol"]) and x["symbol"] not in results)))
+            out.update(attempts=st["attempts"], probes=st["probes"])
+            if "picked" in part:
+                out["batch"], out["pending_symbols"] = _batch_counts(part)
+                if st.get("probe_code") == 402 and out["pending_symbols"]:
+                    out["probe_code"] = 402
             if st["status"] == "done" or part.get("complete") is True:
                 return show("done", "本轮收盘任务已结束，不会重新提交历史错误。")
         else:
@@ -161,6 +207,11 @@ def recovery_status(monitor, account):
     if st["next_retry"] <= now.timestamp():
         return show("due", "已到本轮最早探测时间，等待监控线程检查；尚不代表模型恢复。")
     out["next_check_at"] = st["next_retry"]
+    causes = out.get("batch", {}).get("causes", [])
+    if "market" in causes:
+        return show("waiting", "行情或日 K 获取失败；先复查行情，再短测模型，仅续审未完成项。")
+    if "balance" in causes:
+        return show("waiting", "委员会模型返回 402，余额或额度不足；短测成功后仅续审未完成项。")
     return show("waiting", "等待本轮恢复：先短测委员会模型，成功才继续未完成项。")
 
 
@@ -272,8 +323,29 @@ def _run(monitor, now):
         st.pop("probe_interval", None)
         st.update(status="retry_wait", probes=st["probes"] + 1,
                   next_retry=now.timestamp() + RETRY_SECONDS,
-                  message="等待恢复：先短测试模型连接，未重跑委员会")
+                  message="等待恢复：检查行情和模型连接，未重跑委员会")
         save()                         # 请求之前计数，重启不能绕过限额
+        # 复查和模型短测共享本轮预算；行情仍不可用时不发起任何模型请求。
+        for sym in dict.fromkeys(_market_targets(st, cfg)):
+            try:
+                committee.required_market_data(sym)
+            except committee.MarketDataUnavailable:
+                current = market.now()
+                st["next_retry"] = current.timestamp() + RETRY_SECONDS
+                if (st["probes"] >= MAX_PROBES or not _window(current)
+                        or not next_within_window(current, st["next_retry"])):
+                    stop_recovery("行情或日 K 仍不可用，已到恢复上限或截止时间，未调用模型。")
+                    return
+                monitor.status["daily"] = st["message"] = "行情或日 K 仍不可用，10 分钟后复查，未调用模型。"
+                save()
+                return
+            current, cfg = market.now(), load_config()
+            if current.strftime("%Y%m%d") != day or not _window(current):
+                stop_recovery("行情复查结束时已超过当日窗口，未调用模型。")
+                return
+            if (not cfg["screener"].get("auto_daily", True) or not _plan_authorized(st, cfg)
+                    or not llm.enabled()):
+                return
         probe = llm.test_connection(committee_only=True)
         if not probe.get("ok"):
             results = probe.get("results") or []
@@ -318,8 +390,12 @@ def _run(monitor, now):
         log.exception("收盘流程未完成，保留检查点")
         errors = [type(exc).__name__]    # 不将异常中的URL/凭据写入通知
     if errors:
+        causes = {kind for part in st["checkpoint"].get("accounts", {}).values()
+                  for kind in part.get("summary", {}).get("failure_kinds", {}).values()}
+        reason = ("模型余额或额度不足（402）" if "balance" in causes else
+                  "行情或日 K 暂不可用" if "market" in causes else "收盘流程未完成")
         st.update(status="retry_wait", next_retry=market.now().timestamp() + RETRY_SECONDS,
-                  message="失败：收盘流程未完成；10分钟后短探测再恢复，17:00截止")
+                  message="失败：%s；10 分钟后复查，17:00 截止" % reason)
         if st["attempts"] >= MAX_ATTEMPTS:
             st.update(status="exhausted", message="失败：收盘恢复已达次数上限，需人工检查；未标记完成")
         elif st["probes"] >= MAX_PROBES:

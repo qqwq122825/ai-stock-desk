@@ -53,11 +53,27 @@ def system_prompt(role, roles=None):
 
 
 # ---------------- 档案 ----------------
+class MarketDataUnavailable(RuntimeError):
+    pass
+
+
+def required_market_data(sym):
+    """只有档案必需的报价和日 K 故障才触发行情恢复；不包含可选新闻、周 K。"""
+    try:
+        q = market.get_quote(sym)
+        bars = market.get_kline(sym, "day", 150)
+        if not q or not bars:
+            raise ValueError("empty market data")
+    except (ValueError, OSError):
+        raise MarketDataUnavailable("行情或日 K 暂不可用") from None
+    return q, bars
+
+
 def build_dossier(sym, account="paper", intent="open"):
     from . import screener
     sym = market.normalize(sym)
-    q = market.get_quote(sym)
-    kl = indicators.merge_live(market.get_kline(sym, "day", 150), q, market.today_str())
+    q, bars = required_market_data(sym)
+    kl = indicators.merge_live(bars, q, market.today_str())
     try:
         wk = market.get_kline(sym, "week", 60)
     except Exception:
@@ -351,19 +367,66 @@ def get_run(run_id):
 
 
 # ---------------- 内置模式 ----------------
+class BalanceUnavailable(RuntimeError):
+    def __init__(self):
+        super().__init__("委员会模型返回 402，余额或额度不足，本批暂停")
+
+
+class ReviewBatch:
+    """仅在本次自动收盘尝试内共享。用首个真实请求检查 402 后开放并发，不额外付费试探。"""
+    def __init__(self):
+        self._first = threading.Lock()
+        self._ready = threading.Event()
+        self._blocked = threading.Event()
+
+    def check(self):
+        if self._blocked.is_set():
+            raise BalanceUnavailable()
+
+    def chat(self, send):
+        if not self._ready.is_set():
+            with self._first:
+                if not self._ready.is_set():
+                    try:
+                        return self._send(send)
+                    finally:
+                        # 首次请求结束即可放行；若为 402，_send 已先关闭本批。
+                        self._ready.set()
+        return self._send(send)
+
+    def _send(self, send):
+        from . import operations
+        self.check()
+        try:
+            result = send()
+        except Exception as exc:
+            if getattr(exc, "code", None) != 402:
+                raise
+            self._blocked.set()
+            operations.failure("committee", exc)
+            raise BalanceUnavailable() from None
+        # 已经在途的请求无法撤回，但不能在收到 402 后继续辩论或覆盖故障。
+        self.check()
+        return result
+
+
 def _ask(role, payload, roles, cfg):
     from . import llm
     from . import operations
     cfg = dict(cfg, _usage_source="committee:" + role)
+    batch = cfg.pop("_review_batch", None)
     msgs = [{"role": "system", "content": system_prompt(role, roles)},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)}]
     last = None
     for attempt in range(2):
         try:
-            answer = llm.parse_json(llm.chat(msgs, cfg))
+            reply = batch.chat(lambda: llm.chat(msgs, cfg)) if batch else llm.chat(msgs, cfg)
+            answer = llm.parse_json(reply)
             validate_role_output(role, answer)
             operations.success("committee")
             return answer
+        except BalanceUnavailable:
+            raise
         except Exception as e:
             last = e
             if attempt == 1 or getattr(e, "code", None) in (401, 402, 403):
@@ -386,11 +449,14 @@ def _brief(op):
     return {k: op[k] for k in keep if k in op}
 
 
-def run_builtin(sym, account="paper", intent="open", trigger="manual", progress=None, rid=None):
+def run_builtin(sym, account="paper", intent="open", trigger="manual", progress=None, rid=None, *, batch=None):
     from . import llm
     if not llm.enabled():
         raise RuntimeError("内置大模型未启用，请用外部模式：agent_cli.py committee start %s" % sym)
     ai_cfg = dict(load_config()["ai"])
+    if batch is not None:
+        batch.check()
+        ai_cfg["_review_batch"] = batch
     if ai_cfg.get("committee_model"):
         ai_cfg["llm_model"] = ai_cfg["committee_model"]
     rounds = load_config()["committee"]["debate_rounds"]

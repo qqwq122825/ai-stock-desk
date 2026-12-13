@@ -455,8 +455,11 @@ def api_recovery_status(q, body):
 
 @route("GET", "/api/autopilot")
 def api_autopilot(q, body):
-    from core import autopilot
-    return autopilot.status(MONITOR, q.get("account", "paper"))
+    from core import autopilot, close_job
+    account = q.get("account", "paper")
+    status = autopilot.status(MONITOR, account)
+    status["recovery"] = close_job.recovery_status(MONITOR, account)
+    return status
 
 
 @route("GET", "/api/timeline")

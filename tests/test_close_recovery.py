@@ -5,6 +5,7 @@ import json
 import tempfile
 import types
 import unittest
+from urllib.error import HTTPError
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -138,6 +139,50 @@ class TestCloseRecoveryScheduler(unittest.TestCase):
         self.assertEqual(self.state()["next_retry"], self.now.timestamp()+600)
         self.assertNotIn("probe_code", self.state())
         self.assertNotIn("FIXTURE", json.dumps(self.state()))
+
+    def market_failure(self):
+        part = {"picked": [{"symbol": s} for s in ("sz000001", "sz000002", "sz000003")],
+                "results": {"sz000001": {"status": "approved"}},
+                "summary": {"failure_kinds": {"sz000001": "market", "sz000002": "market",
+                                               "sz000004": "market"}}}
+        self.job._save(dict(version=1, day=self.day, status="retry_wait", attempts=1,
+                            probes=0, next_retry=self.now.timestamp(),
+                            checkpoint={"account_order": ["paper"], "accounts": {"paper": part}}))
+
+    def test_recheck_only_unfinished_failed_market_data_before_model(self):
+        self.market_failure()
+        failure = self.job.committee.MarketDataUnavailable()
+        with patch.object(self.job.committee, "required_market_data", side_effect=[failure, ({}, [])]) as quotes:
+            self.poll()
+            self.probe.assert_not_called()
+            self.run.assert_not_called()
+            self.assertEqual(self.state()["probes"], 1)
+            self.poll(minutes=10)
+            self.probe.assert_called_once_with(committee_only=True)
+            self.run.assert_called_once()
+            self.assertEqual(self.state()["status"], "done")
+            self.assertEqual([c.args[0] for c in quotes.call_args_list], ["sz000002", "sz000002"])
+
+    def test_continuous_market_failure_uses_same_budget_no_model_calls(self):
+        self.market_failure()
+        with patch.object(self.job.committee, "required_market_data",
+                          side_effect=self.job.committee.MarketDataUnavailable()) as quotes:
+            for _ in range(8):
+                self.poll(minutes=10)
+        self.assertEqual(quotes.call_count, self.job.MAX_PROBES)
+        self.assertEqual(self.state()["status"], "exhausted")
+        self.probe.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_recheck_ending_after_cutoff_never_calls_model(self):
+        self.market_failure()
+        def late(sym):
+            self.now = self.now.replace(hour=17)
+        with patch.object(self.job.committee, "required_market_data", side_effect=late):
+            self.poll()
+        self.assertEqual(self.state()["status"], "exhausted")
+        self.probe.assert_not_called()
+        self.run.assert_not_called()
 
     def test_actual_attempts_are_bounded(self):
         self.run.return_value = self.failure
@@ -357,6 +402,73 @@ class TestDailyCheckpointRecovery(Base):
 
     def run_close(self):
         return daily.run_daily_close(checkpoint=self.checkpoint, save_checkpoint=self.save)
+
+    def test_first_402_stops_three_concurrent_committees_and_reset_resumes(self):
+        from core import committee, operations
+        self.cfg["screener"].update(committee_top=3, committee_parallel=3)
+        self.cfg["committee"]["debate_rounds"] = 4
+        dossier = dict(account={}, risk_limits={}, market_regime={}, fundamentals={}, existing_plan=None)
+        error = HTTPError("https://fixture.invalid", 402, "PRIVATE_FIXTURE", {}, None)
+        self.addCleanup(error.close)
+        with patch.object(committee, "load_config", return_value=self.cfg), \
+                patch.object(committee, "build_dossier", return_value=dossier), \
+                patch.object(operations, "failure") as failure, patch.object(operations, "success"), \
+                patch.object(llm, "chat", side_effect=error) as chat:
+            first = self.run_close()
+            self.assertEqual(chat.call_count, 1)
+            failure.assert_called_once()
+            self.assertNotIn("_review_batch", chat.call_args.args[1])
+            self.assertNotIn("PRIVATE_FIXTURE", json.dumps(self.checkpoint))
+            self.assertEqual(first["failure_kinds"], {c["symbol"]: "balance" for c in self.cands})
+            self.assertFalse(first["reviewed"])
+            self.assertFalse(db.one("SELECT id FROM committee_runs WHERE status!='error'"))
+            self.checkpoint = json.loads(json.dumps(self.checkpoint))
+            chat.reset_mock()
+            chat.side_effect = None
+            chat.return_value = json.dumps(dict(stance="中性", summary="fixture", veto=False, decision="wait"))
+            second = self.run_close()
+            self.assertEqual(len(second["reviewed"]), 3)
+            self.assertFalse(second["errors"])
+            self.assertEqual(chat.call_count, 51)
+            chat.reset_mock()
+            self.run_close()
+            chat.assert_not_called()
+            self.assertEqual(self.mocks[2].call_count, 1)
+
+    def test_402_mid_batch_cancels_later_roles_not_prior_results(self):
+        from core import committee, operations
+        self.cfg["committee"]["debate_rounds"] = 1
+        dossier = dict(account={}, risk_limits={}, market_regime={}, fundamentals={}, existing_plan=None)
+        roles = []
+        def send(msgs, cfg):
+            roles.append(cfg["_usage_source"])
+            if len(roles) == 17:  # 11 roles for first symbol, then 5 analysts and first bull
+                error = HTTPError("https://fixture.invalid", 402, "fixture", {}, None)
+                self.addCleanup(error.close)
+                raise error
+            return json.dumps(dict(summary="fixture", veto=False, decision="pass"))
+        with patch.object(committee, "load_config", return_value=self.cfg), \
+                patch.object(committee, "build_dossier", return_value=dossier), \
+                patch.object(operations, "failure"), patch.object(operations, "success"), \
+                patch.object(llm, "chat", side_effect=send):
+            first = self.run_close()
+            self.assertEqual(len(roles), 17)
+            self.assertEqual(roles[-1], "committee:bull")
+            self.assertEqual(first["failure_kinds"], {"sh600036": "balance"})
+            self.assertEqual(len(first["reviewed"]), 1)
+            second = self.run_close()
+            self.assertEqual(len(roles), 28)
+            self.assertEqual(len(second["reviewed"]), 2)
+            self.assertEqual(first["reviewed"][0]["run_id"], second["reviewed"][0]["run_id"])
+
+    def test_kline_402_text_is_not_model_balance(self):
+        with patch.object(market, "get_kline", side_effect=ValueError("fixture 402")), \
+                patch.object(llm, "chat") as chat:
+            result = self.run_close()
+        self.assertEqual(result["failure_kinds"], {"sz000001": "market"})
+        self.assertNotIn("fixture 402", json.dumps(self.checkpoint))
+        self.assertFalse(result["reviewed"])
+        chat.assert_not_called()
 
     def test_partial_failure_retries_only_original_failed_candidate(self):
         calls = []
