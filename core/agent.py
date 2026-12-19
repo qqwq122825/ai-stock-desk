@@ -118,7 +118,7 @@ def model_risk_limits(risk):
 
 
 def _paper_session_recheck(cfg, screen, items, watch, quotes, snap, regime, emotion):
-    """上一工作日收盘通过但有效期未覆盖常规时段：在一次已有巡检中提示，不续签。"""
+    """上一工作日的观察池或未覆盖盘中的过期批准：仅提示一次，不授权、不续签。"""
     from datetime import timedelta
     from . import close_job, committee
     now = market.now()
@@ -150,7 +150,8 @@ def _paper_session_recheck(cfg, screen, items, watch, quotes, snap, regime, emot
         return
     # 不把模型请求失败当成已经复核。只认本服务写入的决策回执，不读模型自由文本。
     for row in db.all("SELECT results FROM decisions WHERE ts>=?", (midnight,)):
-        if db.jloads(row["results"], {}).get("session_recheck"):
+        receipt = db.jloads(row["results"], {})
+        if receipt.get("session_recheck") or receipt.get("observation_recheck"):
             return
     limits = [(regime, "state")]
     if _style_of("paper", cfg) == "momentum":
@@ -163,6 +164,51 @@ def _paper_session_recheck(cfg, screen, items, watch, quotes, snap, regime, emot
     picked = {p["symbol"] for p in part["picked"]}
     watched = {w["symbol"] for w in watch}
     held = {p["symbol"] for p in snap["positions"]}
+    if part.get("observation"):
+        from . import observation
+        if (not part.get("complete") or not observation.eligible(screen)
+                or not since <= part.get("started_at", 0) < since + 86400):
+            return
+        obs = observation.public(part)
+        if not obs or obs["status"] != "done":
+            return
+        ranks = {(x["symbol"], x["rank"]) for x in obs["items"] if x["view"] == "watch"}
+        if not ranks:
+            return
+        # 正常巡检只读前十；跳过持仓等情况时初审可能顺延，单独核对同批原始排名。
+        roster = screen["candidates"]
+        if max(rank for _, rank in ranks) > len(roster):
+            from . import screener
+            full = screener.latest_candidates(len(part["screen"]["candidates"]), "paper")
+            if not full or full.get("account") != "paper" or full.get("screen_id") != screen["screen_id"]:
+                return
+            roster = full["candidates"]
+        syms = [c["symbol"] for c in roster if (c["symbol"], c["rank"]) in ranks
+                and not committee.current_review(c["symbol"], "paper") and c["symbol"] not in held
+                and (not cfg["risk"]["restrict_to_watchlist"] or c["symbol"] in watched)]
+        if not syms:
+            return
+        fresh = market.get_quotes(syms)
+        signals = {}
+        for sym in syms:
+            q = fresh.get(sym)
+            if (not q or q.get("symbol") != sym or db.one(
+                    "SELECT id FROM trades WHERE account='paper' AND symbol=? AND ts>=? LIMIT 1",
+                    (sym, part["started_at"]))):
+                continue
+            try:
+                price = _paper_buy_terms({"symbol": sym}, q, cfg)
+                size_and_check("paper", {"action": "buy"}, dict(q, ask1=max(price, q["ask1"])),
+                               snap, cfg, watched, regime_cap=cap)
+            except OrderError:
+                continue
+            signals[sym] = {k: q.get(k) for k in ("price", "pct", "high", "low", "time", "vol_ratio")}
+        if signals:
+            return dict(source="observation", screen_id=screen["screen_id"], account="paper",
+                        quotes=signals, authorized=False,
+                        instruction='昨日只做过观察初审。用今日行情重新判断，仅限模拟盘；无把握就观望。'
+                                    '有新意向须明确 accounts=["paper"]，本轮仅能发起正式审核，不能成交。')
+        return
     for item in items:
         sym = item["symbol"]
         old = part["results"].get(sym) or {}
@@ -348,7 +394,9 @@ def build_context(with_ticks=True, with_intel=True, *, session_recheck=False):
         try:
             hint = _paper_session_recheck(cfg, paper_screen, cands["paper"]["items"], watch, quotes,
                                           accounts["paper"], regime, emotion)
-            if hint:
+            if hint and hint.get("source") == "observation":
+                extra["observation_recheck"] = hint
+            elif hint:
                 stock = stocks[hint["symbol"]]
                 if (stock.get("watch_note") or "").startswith("模拟盘委员会#%d通过：" % hint["prior_run_id"]):
                     stock["watch_note"] = "历史收盘批准已过期，不可用作买入依据"
@@ -707,7 +755,7 @@ def _paper_sell_terms(act, quote, snap):
 
 
 def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id=None, session_recheck=None,
-                   balance_recheck=None):
+                   balance_recheck=None, observation_recheck=None):
     if isinstance(dec, str):
         from .llm import parse_json
         dec = parse_json(dec)
@@ -725,6 +773,11 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
     if balance_recheck:
         # 服务端提示与实际送审回执分开；模型原文不能自行标记为额度恢复。
         results["balance_recheck"] = {k: balance_recheck[k] for k in ("symbol", "prior_run_id", "account")}
+
+    observed = set()
+    if observation_recheck:
+        observed = set(observation_recheck["quotes"])
+        results["observation_recheck"] = dict(screen_id=observation_recheck["screen_id"], symbols=sorted(observed))
 
     for w in dec.get("watchlist_add") or []:
         try:
@@ -789,7 +842,8 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                 reminder = session_recheck or balance_recheck
                 rechecking = (reminder and side == "buy"
                               and market.normalize(act["symbol"]) == reminder["symbol"])
-                if rechecking:
+                researching = bool(observed and side == "buy" and market.normalize(act["symbol"]) in observed)
+                if rechecking or researching:
                     if (act.get("accounts") != ["paper"] or not cfg["committee"]["required_for_buy"]
                             or not cfg["committee"]["auto_run_builtin"]):
                         denial_source = "authorization"
@@ -809,11 +863,17 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                 if side == "buy" and (cfg["committee"]["required_for_buy"] or expected_review_id is not None):
                     from . import committee, llm
                     run = committee.current_review(act["symbol"] if paper_buy else q["symbol"], acct)
-                    if rechecking and balance_recheck:
+                    if researching or (rechecking and balance_recheck):
                         denial_source = "review"
-                        if (not paper_buy or expected_review_id is not None or not run or run["status"] != "error"
-                                or run["id"] != balance_recheck["prior_run_id"]
+                        if (not paper_buy or expected_review_id is not None
                                 or any(p["symbol"] == q["symbol"] for p in snap["positions"])):
+                            raise OrderError("复核条件已变化，本轮不买")
+                        if researching:
+                            if (run or not market.is_market_open() or not llm.enabled()
+                                    or any(a.get("symbol") == q["symbol"] and a.get("committee_run")
+                                           for a in results["actions"])):
+                                raise OrderError("观察标的已有会议或已不满足正式送审条件，本轮不买")
+                        elif not run or run["status"] != "error" or run["id"] != balance_recheck["prior_run_id"]:
                             raise OrderError("额度复审条件已变化，本轮不买")
                         # 只为仍能通过当前盘口、资金和风险预检的明确新意向申请复审。
                         denial_source = "risk"
@@ -824,12 +884,19 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                         denial_source = "execution"
                         _paper_buy_terms(act, q, cfg)
                         denial_source = "review"
-                        started = committee.retry_paper_balance(balance_recheck, q)
-                        if not started or not started["started"]:
-                            raise OrderError("额度复审条件已变化或已有新会议，本轮不买")
-                        r.update(status="committee_running", committee_run=started["run_id"],
-                                 recovery_of=run["id"], summary=None,
-                                 error="额度故障后已重新送审 #%d，仅审核不补单，须等待新决策" % started["run_id"])
+                        if researching:
+                            started = committee.run_async(q["symbol"], "paper", "open", trigger="观察池正式复核")
+                            if not started["started"]:
+                                raise OrderError("已有新会议，未重复送审，本轮不买")
+                            r.update(status="committee_running", committee_run=started["run_id"], summary=None,
+                                     error="观察池已送正式审核 #%d，仅审核，须等待新决策" % started["run_id"])
+                        else:
+                            started = committee.retry_paper_balance(balance_recheck, q)
+                            if not started or not started["started"]:
+                                raise OrderError("额度复审条件已变化或已有新会议，本轮不买")
+                            r.update(status="committee_running", committee_run=started["run_id"],
+                                     recovery_of=run["id"], summary=None,
+                                     error="额度故障后已重新送审 #%d，仅审核不补单，须等待新决策" % started["run_id"])
                         results["actions"].append(r)
                         continue
                     if rechecking and run and run["id"] <= session_recheck["prior_run_id"]:

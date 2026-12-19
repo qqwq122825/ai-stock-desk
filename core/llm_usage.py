@@ -20,7 +20,8 @@ TOKEN_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens", "cache_hit_t
               "cache_miss_tokens", "reasoning_tokens")
 _roles = ("technical", "capital", "news", "fundamental", "sentiment", "bull", "bear",
           "research_manager", "trader", "risk", "pm")
-_sources = {"decision", "wechat", "connection_test", "unclassified", "committee"} | {
+_sources = {"decision", "wechat", "connection_test", "unclassified", "committee",
+            "observation:technical", "observation:bear"} | {
     "committee:" + role for role in _roles}
 
 

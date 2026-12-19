@@ -12,7 +12,7 @@
 import logging
 import time
 
-from . import broker, committee, db, llm, market, notify, screener
+from . import broker, committee, db, llm, market, notify, observation, screener
 from .config import load_config
 
 log = logging.getLogger("daily")
@@ -55,7 +55,7 @@ def run_daily_close(progress=None, force=False, accounts=None, checkpoint=None, 
                 continue
         try:
             cp = checkpoint["accounts"].setdefault(a, {}) if checkpoint is not None else None
-            r = _close_one(a, progress, checkpoint=cp, save_checkpoint=save, batch=batch)
+            r = _close_one(a, progress, checkpoint=cp, save_checkpoint=save_checkpoint, batch=batch)
         except CheckpointError:
             raise
         except Exception as e:
@@ -175,7 +175,7 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
     cold = None
     if regime.get("position_cap", 1) <= 0:
         cold = _zero_cap_reason(regime)
-        say("%s，不开新仓，跳过委员会" % cold)
+        say("%s，不开新仓，跳过正式开仓审核" % cold)
         n = 0
     elif emo.get("stage") == "冰点" or 0 < (emo.get("position_cap") or 1) <= 0.15:
         # 冰点日（或跌停多、上限被压到 15% 的日子）只送分最高的几只（选出来的本来就是大跌里逆势走强的）
@@ -184,15 +184,23 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
     if not llm.enabled():
         say("内置大模型未启用，只选股不开委员会")
         n = 0
+    # 只有自动收盘才可新增研究；旧批次或手动 daily-close 不追溯收费。
+    observe = (cold and account == "paper" and cp is not None and save_checkpoint is not None
+               and batch is not None and observation.eligible(res) and llm.enabled()
+               and "paper" in cfg["ai"]["accounts"] and cfg["screener"].get("auto_daily", True))
+    research = []
     if cp is not None and "picked" in cp:
         picked, skipped = cp["picked"], cp.get("skipped", [])
     else:
         held = {p["symbol"] for p in broker.get_positions(account)}
         picked, skipped = [], []
         min_score = cfg["screener"].get("committee_min_score", 0.5)
+        quota = observation.limit(cfg) if observe else n
         for c in cands:
-            if len(picked) >= n:
+            if len(picked) >= quota:
                 break
+            if observe and not observation.valid_candidate(c, picked):
+                continue
             if c["score"] < min_score:
                 skipped.append("%s(分太低)" % c["name"]); continue
             if c["symbol"] in held or committee.approved_run(c["symbol"], account):
@@ -201,9 +209,19 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
                       "AND status IN ('approved','rejected')", (c["symbol"], account, time.time() - 20 * 3600)):
                 skipped.append("%s(今天审过)" % c["name"]); continue
             picked.append(c)
+        if observe:
+            research, picked = picked, []  # 正式审核/重试始终看到空队列
         if cp is not None:
             cp.update(picked=picked, skipped=skipped, results={})
-            save()  # 固定候选后才发模型请求；重试不会补位扩展到新的候选
+            # 有研究时由 review 同时保存空正式队列和研究占位，避免中断后漏掉研究。
+            if not research:
+                save()
+    observation_text = ""
+    if observe and not picked and not cp.get("results") and (research or cp.get("observation")):
+        say("模拟盘观察初审：仅研究，不授予开仓权限")
+        obs = observation.review(cp, research, save, load_config)
+        observation_text = observation.label(obs)
+        summary["observation_summary"] = observation_text
     summary["skipped"] = skipped
     summary["failure_kinds"] = {}
     summary["deferred_symbols"] = []
@@ -312,7 +330,10 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
         reason = cold or ("内置大模型未启用" if not llm.enabled() else "本批没有候选" if not cands
                           else "送审名额为 0" if not n else "无符合送审条件的候选")
         summary["no_review_reason"] = reason
-        lines.append("今天没有送审（%s）" % reason)
+        if observation_text:
+            lines.append("未送正式开仓审核（%s）。%s；仅研究，不是买入许可。" % (reason, observation_text))
+        else:
+            lines.append("今天没有送审（%s）" % reason)
     if emo.get("themes"):
         lines.append("\n🔥 热门题材：" + "、".join("%s(%d家涨停)" % (t["name"], t["zt"]) for t in emo["themes"][:5]))
     lines.append("\n选股前5：" + "、".join("%s(%.1f)" % (c["name"], c["score"]) for c in cands[:5]))
@@ -321,6 +342,8 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
         save()
         return summary
     outcome = "审核未完成" if summary["errors"] else "未送审" if summary.get("no_review_reason") else "通过%d只" % len(summary["approved"])
+    if observation_text:
+        outcome = observation_text + "，禁止新开仓"
     notify.send(an + "收盘总结：%s，%s" % (regime.get("state"), outcome), "\n".join(lines),
                 kind="daily", account=account)
     try:
@@ -329,7 +352,8 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
             now.strftime("%m-%d"), regime.get("state"), len(summary["reviewed"]),
             "、".join(a["name"] for a in summary["approved"]) or "无",
             "、".join(a["name"] for a in summary["rejected"]) or "无")
-            + ("；未送审：" + summary["no_review_reason"] if summary.get("no_review_reason") else ""),
+            + ("；未送审：" + summary["no_review_reason"] if summary.get("no_review_reason") else "")
+            + ("；" + observation_text + "，仅研究，无开仓授权" if observation_text else ""),
             author="daily-close")
     except Exception:
         pass

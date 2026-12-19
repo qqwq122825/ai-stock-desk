@@ -14,6 +14,7 @@ watch(current,s=>{
 },{immediate:true})
 onBeforeUnmount(cancel)
 const batch=computed(()=>screenBatch(props.account,current.value,history.value))
+const observation=computed(()=>!checking.value && batch.value?.observation)
 const stages=computed(()=>[
   ['error','审核出错','#ff7687'],['active','进行中','#59d4ef'],['approved','已通过','#4fd9a7'],['wait','等条件','#f3c57e'],['rejected','未通过','#96a8cb'],
   ...(props.page==='screen'?[['unseen','未见审核','#6c83a6']]:[]),...(props.counts.other?[['other','其他状态','#bca4f4']]:[]),
@@ -32,6 +33,19 @@ const nextCheck=computed(()=>{
     <p v-else-if="batch" class="rv-batch" :class="{warn:batch.warn}" role="status">
       <strong>{{batch.title}}</strong><span>{{batch.detail}}</span>
     </p>
+    <section v-if="observation" class="rv-pool" aria-label="研究观察池">
+      <header><h3>研究观察池</h3><span :class="{warn:observation.status==='error'}">{{observation.label}}</span></header>
+      <p v-if="observation.reason">{{observation.reason}}</p>
+      <ul v-if="observation.items.length">
+        <li v-for="item in observation.items" :key="item.symbol">
+          <header><b>#{{item.rank}} {{item.name}} <small>{{item.symbol}}</small></b>
+            <span :class="{watch:item.view==='watch'}">{{item.view==='watch'?'列入观察':'不列入'}}</span>
+          </header>
+          <p><b>亮点</b> {{item.strength}}</p><p><b>风险</b> {{item.risk}}</p>
+        </li>
+      </ul>
+      <p>仅供观察，不是买入授权。下一工作日盘中条件恢复时，巡检可提示 AI 重新判断，仍须正式过会和风控；持续禁开仓则本批到期。</p>
+    </section>
     <header class="rv-heading"><div><span class="rv-rail" aria-hidden="true"></span><h3>{{page==='screen'?'个股最近审核':'审核进度'}}</h3><span class="rv-scope">{{page==='screen'?'本批候选':'近期股票'}} · {{total}} 只</span></div>
       <button v-if="total || filterFailed" class="rv-filter" type="button" :aria-pressed="filterFailed" @click="$emit('toggle')">{{filterFailed?'显示全部':'只看失败'}}</button>
     </header>
@@ -47,6 +61,12 @@ const nextCheck=computed(()=>{
 <style scoped>
 .rv-batch{display:flex;align-items:baseline;gap:3px 14px;flex-wrap:wrap;margin:0 0 12px;padding-bottom:10px;border-bottom:1px solid #294866;font-size:13px;line-height:1.55}
 .rv-batch strong{font-size:15px;color:#72e4ee}.rv-batch.warn strong{color:#ffc681}
+.rv-pool{border-bottom:1px solid #294866;margin-bottom:12px;padding-bottom:10px;color:#aec2da;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.rv-pool header{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 12px}.rv-pool h3{margin:0;font-size:15px;color:#dbf7fc}
+.rv-pool ul{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:8px;margin:8px 0;padding:0;list-style:none}
+.rv-pool li{padding:10px 12px;border:1px solid #2b4867;border-radius:8px;background:#0d1a30}
+.rv-pool li header{justify-content:space-between}.rv-pool b{color:#dae9ff}.rv-pool small{color:#99b4d6;font-weight:400}
+.rv-pool p{margin:5px 0 0}.rv-pool .watch{color:#72e4ee}.rv-pool .warn{color:#ffc681}
 .rv-summary{margin:12px clamp(12px,2.1vw,22px) 18px;padding:13px 15px 11px;border:1px solid #294866;border-radius:10px;background:linear-gradient(100deg,#102239,#101b33);color:#d5e3f7}
 .rv-heading,.rv-heading>div,.rv-metrics,.rv-status{display:flex;align-items:center;flex-wrap:wrap}.rv-heading{justify-content:space-between;gap:8px}.rv-heading>div{gap:8px}.rv-heading h3{margin:0;font-size:15px;letter-spacing:.06em;color:#dbf7fc}.rv-rail{width:3px;height:14px;background:#49d4e6;border-radius:2px}
 .rv-scope,.rv-note{color:#a6b9d3;font-size:12px}.rv-filter{cursor:pointer;padding:4px 9px;border:1px solid #46617e;border-radius:6px;background:#152a43;color:#cddff2;font-size:12px;font-weight:600;line-height:1.4}.rv-filter[aria-pressed=true]{border-color:#bd7682;color:#ffd5db;background:#3b2635}.rv-filter:focus-visible{outline:2px solid #73eaff;outline-offset:2px}

@@ -6,7 +6,8 @@ import {tokenFields} from '../usage.js'
 import {createReadResource} from '../resource.js'
 const {value,loading,error,load,cancel}=createReadResource(), grouping=ref('sources')
 const rows=computed(()=>value.value?.[grouping.value] || [])
-const sources={decision:'盘中决策',wechat:'微信机器人',connection_test:'连接测试',committee:'委员会',unclassified:'未分类'}
+const sources={decision:'盘中决策',wechat:'微信机器人',connection_test:'连接测试',committee:'委员会',unclassified:'未分类',
+  'observation:technical':'观察初审 · 技术','observation:bear':'观察初审 · 反方'}
 const display=s=>grouping.value==='sources'?(sources[s] || (s.startsWith('committee:')?'委员会 · '+s.slice(10):s)):s
 const n=x=>x===null?'未知':new Intl.NumberFormat('zh-CN').format(x)
 function refresh(){return load(s=>liveApi.usage(s))}

@@ -90,6 +90,8 @@ def _completed_message(result):
         name = {"paper": "模拟盘", "live": "实盘"}.get(account, "")
         if row.get("reviewed"):
             parts.append("%s已审核 %d 只" % (name, len(row["reviewed"])))
+        elif account == "paper" and row.get("observation_summary"):
+            parts.append("模拟盘%s，未送正式审核" % row["observation_summary"])
         elif row.get("no_review_reason"):
             parts.append("%s未送审（%s）" % (name, row["no_review_reason"]))
         elif row.get("screen_id"):
@@ -123,9 +125,16 @@ def _restore_finished(st, cfg, now):
             continue
         started = part.get("started_at")
         symbols = _symbols(part)
-        if (not part.get("screen") or not symbols or len(symbols) != len(part["picked"])
-                or type(started) not in (int, float) or not 0 < started <= now.timestamp()
+        if (not part.get("screen") or type(started) not in (int, float) or not 0 < started <= now.timestamp()
                 or market.datetime.fromtimestamp(started, market.CN_TZ).date() != now.date()):
+            ready = False
+            continue
+        if account == "paper" and part.get("observation"):
+            from . import observation
+            if observation.public(part):
+                # 初审开始前已持久化占位；只补汇总，不为恢复它额外付费短测。
+                continue
+        if not symbols or len(symbols) != len(part["picked"]):
             ready = False
             continue
         results = part["results"]
@@ -253,6 +262,11 @@ def batch_history(account):
             row = dict(counts, day=day, screen_id=sid, pending_symbols=pending,
                        stopped=st["status"] == "exhausted", probe_402=st.get("probe_code") == 402)
             row["pending_kinds"] = _pending_kinds(part, pending, st)
+            if account == "paper" and counts.get("no_position") and part.get("observation"):
+                from . import observation
+                observed = observation.public(part)
+                if observed:
+                    row["observation"] = observed
             started = part.get("started_at")
             # 仅原批次当天有效的起始时间可用于关联；缺失时仍保留批次统计。
             if (type(started) in (int, float) and now.timestamp() - 30 * 86400 <= started <= now.timestamp()
