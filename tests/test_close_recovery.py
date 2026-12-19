@@ -459,6 +459,34 @@ class TestDailyCheckpointRecovery(Base):
     def run_close(self):
         return daily.run_daily_close(checkpoint=self.checkpoint, save_checkpoint=self.save)
 
+    def test_market_cap_is_not_relabeled_as_emotion_or_review_failure(self):
+        from core import close_job
+        self.screen["regime"].update(state="冰点", position_cap=0,
+                                      emotion={"stage": "修复", "position_cap": 0.5})
+        with patch.object(daily.committee, "run_builtin") as run:
+            result = self.run_close()
+            run.assert_not_called()
+        title, body = next((t, b) for t, b in SENT if "收盘总结" in t)
+        self.assertIn("未送审", title)
+        self.assertIn("今天没有送审（大盘冰点，新开仓上限 0%）", body)
+        self.assertNotIn("审核结果已保存", close_job._completed_message(result))
+        self.assertTrue(self.checkpoint["accounts"]["paper"]["complete"])
+        self.assertEqual(result["reviewed"], [])
+        both = {"accounts": {"paper": result, "live": {"reviewed": [{"run_id": 1}]}}}
+        self.assertIn("模拟盘未送审（大盘冰点，新开仓上限 0%）；实盘已审核 1 只",
+                      close_job._completed_message(both))
+
+    def test_missing_index_is_not_described_as_normal_market_timing(self):
+        self.screen["regime"].update(state="冰点", position_cap=0, risk_error="沪深300指数行情缺失")
+        self.assertEqual(self.run_close()["no_review_reason"], "行情数据异常，新开仓上限 0%")
+
+    def test_emotion_zero_cap_and_no_candidates_are_distinct(self):
+        reason = daily._zero_cap_reason({"state": "震荡", "position_cap": 0,
+                                        "emotion": {"stage": "退潮", "position_cap": 0}})
+        self.assertIn("情绪退潮", reason)
+        self.cands.clear()
+        self.assertEqual(self.run_close()["no_review_reason"], "本批没有候选")
+
     def test_summary_identifies_approval_without_promising_a_purchase(self):
         self.cfg["screener"]["committee_top"] = 1
         with patch.object(daily.committee, "run_builtin", return_value=self.result(123)):

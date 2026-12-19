@@ -82,6 +82,21 @@ def _errors(result):
         str(e) for x in rows for e in x.get("errors", [])]
 
 
+def _completed_message(result):
+    # 多账户收盘可能只有模拟盘参与，未录入资金的实盘不计作已审核。
+    accounts = result.get("accounts") or {result.get("account"): result}
+    parts = []
+    for account, row in accounts.items():
+        name = {"paper": "模拟盘", "live": "实盘"}.get(account, "")
+        if row.get("reviewed"):
+            parts.append("%s已审核 %d 只" % (name, len(row["reviewed"])))
+        elif row.get("no_review_reason"):
+            parts.append("%s未送审（%s）" % (name, row["no_review_reason"]))
+        elif row.get("screen_id"):
+            parts.append(name + "未送审")
+    return "完成：" + ("；".join(parts) or "收盘流程结束")
+
+
 def _plan_authorized(st, cfg):
     permitted = cfg["ai"].get("accounts") or []
     plan = (st or {}).get("checkpoint", {}).get("account_order")
@@ -571,11 +586,13 @@ def _run(monitor, now):
         monitor.status["daily"] = st["message"]
         notify.send("收盘流程未完成", st["message"] + "。已完成的审核保留，不重复付费审核。", kind="system")
     else:
-        st.update(status="done", message="完成：收盘流程成功（审核结果已保存）")
+        st.update(status="done", message=_completed_message(result))
         save()                         # done JSON 是权威状态；旧标记仅兼容旧页面
         _write(marker, day)
         monitor.status["daily"] = st["message"]
         if st["attempts"] > 1:
             message = ("已从保存的审核结果补齐收盘汇总，本次未测试模型连接、未重新审核或交易。"
                        if summary_only else "模型连接恢复后，未完成的收盘审核已补齐；未触发交易。")
+            if not result.get("reviewed"):
+                message = st["message"] + "；未触发交易。"
             notify.send("收盘流程已恢复", message, kind="system")

@@ -136,6 +136,18 @@ def finished_reviews(account, symbols, started, now):
     return results
 
 
+def _zero_cap_reason(regime):
+    """只说明原批次的择时快照，不按当前配置倒推历史阈值。"""
+    emo = regime.get("emotion") or {}
+    if regime.get("risk_error") or regime.get("error") or regime.get("emotion_error") or emo.get("error"):
+        return "行情数据异常，新开仓上限 0%"
+    state, stage = regime.get("state"), emo.get("stage")
+    labels = ["大盘" + state] if state in ("强势", "震荡", "弱势", "冰点") else []
+    if stage and emo.get("position_cap") == 0:
+        labels.append("情绪" + stage)
+    return "，".join(labels + ["新开仓上限 0%"])
+
+
 def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, batch=None):
     say = progress or (lambda m: log.info(m))
     save = _saver(save_checkpoint)
@@ -160,8 +172,9 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
                "reviewed": [], "approved": [], "rejected": [], "errors": []}
     n = cfg["screener"].get("committee_top", 10)
     emo = regime.get("emotion") or {}
-    cold = "情绪%s" % emo["stage"] if emo.get("stage") else "大盘冰点"
+    cold = None
     if regime.get("position_cap", 1) <= 0:
+        cold = _zero_cap_reason(regime)
         say("%s，不开新仓，跳过委员会" % cold)
         n = 0
     elif emo.get("stage") == "冰点" or 0 < (emo.get("position_cap") or 1) <= 0.15:
@@ -296,8 +309,10 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
     if summary["errors"]:
         lines.append("⚠️ 审核未完成：%d只失败或尚未启动，不能当作投研否决或没有候选；保留成功结果等待恢复。" % len(summary["errors"]))
     elif not summary["reviewed"]:
-        lines.append("今天没有送审（%s）" % (cold if regime.get("position_cap", 1) <= 0 else
-                                       "内置大模型未启用" if not llm.enabled() else "候选都已持有或已有结论"))
+        reason = cold or ("内置大模型未启用" if not llm.enabled() else "本批没有候选" if not cands
+                          else "送审名额为 0" if not n else "无符合送审条件的候选")
+        summary["no_review_reason"] = reason
+        lines.append("今天没有送审（%s）" % reason)
     if emo.get("themes"):
         lines.append("\n🔥 热门题材：" + "、".join("%s(%d家涨停)" % (t["name"], t["zt"]) for t in emo["themes"][:5]))
     lines.append("\n选股前5：" + "、".join("%s(%.1f)" % (c["name"], c["score"]) for c in cands[:5]))
@@ -305,14 +320,17 @@ def _close_one(account, progress=None, checkpoint=None, save_checkpoint=None, ba
         cp["summary"] = summary
         save()
         return summary
-    notify.send(an + "收盘总结：%s，通过%d只" % (regime.get("state"), len(summary["approved"])), "\n".join(lines),
+    outcome = "审核未完成" if summary["errors"] else "未送审" if summary.get("no_review_reason") else "通过%d只" % len(summary["approved"])
+    notify.send(an + "收盘总结：%s，%s" % (regime.get("state"), outcome), "\n".join(lines),
                 kind="daily", account=account)
     try:
         from . import agent
         agent.journal_append("【每日收盘自动·" + an + " %s】大盘%s；送审%d只，通过：%s；未通过：%s" % (
             now.strftime("%m-%d"), regime.get("state"), len(summary["reviewed"]),
             "、".join(a["name"] for a in summary["approved"]) or "无",
-            "、".join(a["name"] for a in summary["rejected"]) or "无"), author="daily-close")
+            "、".join(a["name"] for a in summary["rejected"]) or "无")
+            + ("；未送审：" + summary["no_review_reason"] if summary.get("no_review_reason") else ""),
+            author="daily-close")
     except Exception:
         pass
     say("每日收盘流程完成：通过 %d / 送审 %d，用时 %ds" % (len(summary["approved"]), len(summary["reviewed"]),

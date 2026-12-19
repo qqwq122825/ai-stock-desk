@@ -109,7 +109,7 @@ onBeforeUnmount(()=>{alive=false;stopRead?.();clearInterval(timer);cancel();post
       <ul class="ops"><li v-for="x in value.auto.steps" :key="x.name"><div><b>{{x.name}}</b><small>{{x.when}} · {{x.note}}</small></div><span class="op-state">{{states[x.state] || x.state}}</span></li></ul>
     </template>
     <template v-if="value && reviewPage">
-      <ReviewRecovery :counts="counts" :total="rows.length" :page="page" :filter-failed="filterFailed" :kept="keptCount" :recovery="value.recovery" :stale="!!error" @toggle="toggleFailed"/>
+      <ReviewRecovery :account="account" :screen="page==='screen' ? value.latest : null" :counts="counts" :total="rows.length" :page="page" :filter-failed="filterFailed" :kept="keptCount" :recovery="value.recovery" :stale="!!error" @toggle="toggleFailed"/>
       <p v-if="!rows.length" class="notice">{{page==='screen'?'这个账户尚无候选记录。':'这个账户尚无会议记录。'}}</p>
       <p v-else-if="!shown.length" class="notice">当前列表没有审核失败的股票。 <button type="button" class="link" @click="toggleFailed">查看全部股票</button></p>
       <div v-else class="table-wrap"><table class="live-table">
