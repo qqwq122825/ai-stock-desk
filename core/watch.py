@@ -110,18 +110,25 @@ def check(quotes, cfg=None):
                         "rerun": None})
         elif st == "hit":
             rerun = None
+            note = "没开内置大模型/账户没授权给 AI，请自己决定"
             if w["account"] in cfg["ai"]["accounts"]:
                 try:
                     from . import committee, llm
                     if llm.enabled():
-                        rerun = committee.run_async(w["symbol"], w["account"], "open", trigger="等回踩到价复审",
-                                                    then_execute={"accounts": [w["account"]]})["run_id"]
+                        result = committee.run_async(w["symbol"], w["account"], "open", trigger=committee._WATCH_REVIEW,
+                                                     then_execute={"accounts": [w["account"]]})
+                        if result["started"]:
+                            rerun = result["run_id"]
+                            note = "已提交委员会#%d复审，结果请看审核记录" % rerun
+                        else:
+                            note = "已有委员会#%d运行，本次未另开复审" % result["run_id"]
                 except Exception as e:
-                    msg += "；复审启动失败：%s" % e
+                    note = "复审启动失败，请检查运行日志"
+                    log.warning("等回踩启动失败 %s: %s", w["symbol"], type(e).__name__)
+            msg += "；" + note
             db.run("UPDATE entry_watch SET status='triggered',updated_at=?,rerun_id=?,note=? WHERE id=?",
                    (now, rerun, msg, w["id"]))
-            out.append({"watch": w, "status": "hit", "msg": msg + ("；已自动开委员会#%d复审，通过才会买" % rerun if rerun else
-                                                   "；没开内置大模型/账户没授权给 AI，请自己决定"),
+            out.append({"watch": w, "status": "hit", "msg": msg,
                         "price": q["price"], "name": q["name"], "rerun": rerun})
     return out
 

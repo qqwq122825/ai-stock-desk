@@ -64,7 +64,7 @@ const trade=computed(()=>brief.value?.trade)
     <div class="review-strip balance-review" v-if="recovery">
       <div>
         <h3>额度复审 · <a :href="'#paper/market/'+recovery.symbol">{{recovery.symbol}}</a></h3>
-        <span class="meta">今日最近一次 · 原审核 #{{recovery.prior}} · {{recovery.failed}} 报 402</span>
+        <span class="meta">今日最近一次 · {{recovery.origin}} #{{recovery.prior}} · {{recovery.failed}} 报 402</span>
       </div>
       <div>
         <strong :class="recovery.tone">{{recovery.title}}</strong>

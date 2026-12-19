@@ -102,10 +102,14 @@ function recheck(r,now,stale){
 function balanceReview(r,now,stale){
   const today=t=>ts(t)&&t<=now+60&&Math.floor((t+28800)/86400)===Math.floor((now+28800)/86400)
   if(stale||!Number.isFinite(now)||r?.account!=='paper'||!isSymbol(r.symbol)||!id(r.prior)||!today(r.failed_at))return null
-  const base={prior:r.prior,failed:when(r.failed_at).slice(-5),symbol:r.symbol,link:'#paper/reviews',tone:''}
+  const watch=r.source==='entry_watch'
+  const base={prior:r.prior,failed:when(r.failed_at).slice(-5),symbol:r.symbol,link:'#paper/reviews',tone:'',
+    origin:watch?'到价复审':'原审核'}
   if(r.state!=='filled'&&(r.follow!=null||r.trade_id!=null))return null
   if(r.state==='interrupted'&&r.id==null&&r.at==null&&r.run==null)
-    return {...base,title:'原审核因额度中断',tone:'warn',detail:'尚未核实复审提示。盘中须重新判断，只有新的模拟买入意向才可能触发一次复审。'}
+    return {...base,title:'原审核因额度中断',tone:'warn',detail:watch
+      ?'只在当日盯盘仍有效、行情仍满足条件且 AI 再次提出模拟买入时，才可能复审一次。不会补发旧单。'
+      :'尚未核实复审提示。盘中须重新判断，只有新的模拟买入意向才可能触发一次复审。'}
   if(!id(r.id)||!today(r.at)||r.at<r.failed_at)return null
   base.decision=when(r.at).slice(-5)+' 巡检 #'+r.id
   if(r.run==null){

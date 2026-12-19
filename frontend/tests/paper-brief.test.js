@@ -90,3 +90,12 @@ test('首场 402、复审结果和后续独立决策的成交逐级展示',()=>{
     assert.equal(recovery({...done,...patch}),null)
   }
 })
+
+test('到价复审 402 单列来源，不承诺补单，不丢失后续回执',()=>{
+  const watch={...balance,source:'entry_watch'}
+  assert.equal(recovery(watch).origin,'到价复审')
+  assert.match(recovery(watch).detail,/当日盯盘.*不会补发旧单/)
+  assert.equal(recovery(balance).origin,'原审核')
+  assert.equal(recovery({...reminded,source:'entry_watch'}).origin,'到价复审')
+  assert.equal(recovery({...watch,account:'live'}),null)
+})

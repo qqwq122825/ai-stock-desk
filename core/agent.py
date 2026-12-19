@@ -358,7 +358,7 @@ def build_context(with_ticks=True, with_intel=True, *, session_recheck=False):
     if session_recheck and with_intel and not extra:
         try:
             from . import committee
-            hint = committee.paper_balance_candidate(cfg)
+            hint = committee.paper_balance_candidate(cfg, quotes)
             if hint and hint["symbol"] in stocks:
                 _paper_buy_terms(hint, quotes[hint["symbol"]], cfg)
                 extra["balance_recheck"] = hint
@@ -824,7 +824,7 @@ def apply_decision(dec, agent="external", trigger="timer", *, expected_review_id
                         denial_source = "execution"
                         _paper_buy_terms(act, q, cfg)
                         denial_source = "review"
-                        started = committee.retry_paper_balance(balance_recheck)
+                        started = committee.retry_paper_balance(balance_recheck, q)
                         if not started or not started["started"]:
                             raise OrderError("额度复审条件已变化或已有新会议，本轮不买")
                         r.update(status="committee_running", committee_run=started["run_id"],

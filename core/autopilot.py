@@ -370,15 +370,22 @@ def _paper_balance_review(now):
     from . import committee
     dt = market.datetime.fromtimestamp(now, market.CN_TZ)
     midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    rows = db.all("SELECT id,symbol,ts,finished_at,status,decision,final FROM committee_runs "
+    rows = db.all("SELECT id,symbol,ts,finished_at,status,decision,final,committee_runs.trigger FROM committee_runs "
                   "WHERE account='paper' AND mode='builtin' AND intent='open' AND status='error' "
-                  "AND committee_runs.trigger LIKE ? AND ts>=? AND finished_at>=ts AND finished_at<=? "
-                  "ORDER BY id DESC LIMIT 20", ("门禁:llm:%", midnight, now))
-    old = next((r for r in rows if _balance_error(r) and _symbol(r["symbol"]) and _positive(r["id"])), None)
+                  "AND (committee_runs.trigger LIKE ? OR committee_runs.trigger=?) "
+                  "AND ts>=? AND finished_at>=ts AND finished_at<=? "
+                  "ORDER BY id DESC LIMIT 20", ("门禁:llm:%", committee._WATCH_REVIEW, midnight, now))
+    old = next((r for r in rows if _balance_error(r) and _symbol(r["symbol"]) and _positive(r["id"])
+                and (r["trigger"].startswith("门禁:llm:") or (r["trigger"] == committee._WATCH_REVIEW
+                    and committee._watch_origin(r, midnight)))), None)
     if not old:
         return
     prior, sym = old["id"], old["symbol"]
     out = dict(account="paper", prior=prior, symbol=sym, failed_at=old["finished_at"], state="interrupted")
+    prefix = committee._PAPER_RETRY
+    if old["trigger"] == committee._WATCH_REVIEW:
+        out["source"] = "entry_watch"
+        prefix = committee._WATCH_RETRY
     rows = db.all("SELECT id,ts,payload,results FROM decisions WHERE ts>=? AND ts<=? AND results LIKE ? "
                   "ORDER BY id DESC LIMIT 60", (old["finished_at"], now, '%"balance_recheck"%'))
     for d in rows:
@@ -419,7 +426,7 @@ def _paper_balance_review(now):
             return out
         run = db.one("SELECT ts,finished_at,status,decision,final FROM committee_runs WHERE id=? AND symbol=? "
                      "AND account='paper' AND mode='builtin' AND intent='open' AND committee_runs.trigger=?",
-                     (rid, sym, committee._PAPER_RETRY + str(prior)))
+                     (rid, sym, prefix + str(prior)))
         if not run or not d["ts"] <= run["ts"] <= now:
             return out
         out.update(run=rid, state="unverified")
