@@ -48,27 +48,43 @@ def _num(x, default=0.0):
 PAGE_TRIES = 3
 
 
-def _page(p, fid, fs):
+def _page_timeout(deadline):
+    """网页展示用单轮预算；已发出的请求依靠原有网络超时退出。"""
+    if deadline is None:
+        return 10
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("大盘刷新超时")
+    return min(10, remaining)
+
+
+def _page(p, fid, fs, deadline=None):
     """取一页；走代理时个别代理会超时，一页失败不该让整份全市场快照作废，所以单页重试。"""
     err = None
     for i in range(PAGE_TRIES):
+        timeout = _page_timeout(deadline)
         try:
-            return json.loads(market._http_get(CLIST % (p, fid, fs), timeout=10)).get("data")
+            data = json.loads(market._http_get(CLIST % (p, fid, fs), timeout=timeout)).get("data")
+            if not isinstance(data, dict) or not isinstance(data.get("diff"), list) or not data["diff"]:
+                raise ValueError("行情快照缺页")
         except Exception as e:
             err = e
-            time.sleep(0.5 * i)
+            if i + 1 < PAGE_TRIES:
+                time.sleep(0.5 * i)
+        else:
+            _page_timeout(deadline)
+            return data
     raise err
 
 
-def _clist(fs, fid="f6", max_pages=80, workers=6):
-    first = _page(1, fid, fs)
+def _clist(fs, fid="f6", max_pages=80, workers=6, deadline=None):
+    first = _page(1, fid, fs, deadline)
     rows = list(first["diff"])
     pages = min(max_pages, (first["total"] + 99) // 100)
     if pages > 1:
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for d in ex.map(lambda p: _page(p, fid, fs), range(2, pages + 1)):
-                if d:
-                    rows.extend(d["diff"])
+            for d in ex.map(lambda p: _page(p, fid, fs, deadline), range(2, pages + 1)):
+                rows.extend(d["diff"])
     return rows
 
 
@@ -89,14 +105,15 @@ def _norm(r, is_etf=False):
             "board": "etf" if is_etf else market.board(sym)}
 
 
-def snapshot_all(ttl=60):
+def snapshot_all(ttl=60, *, deadline=None):
     """全A股 + ETF 快照（缓存 ttl 秒）。"""
     with _lock:
         hit = _cache.get("all")
         if hit and time.time() - hit[0] < ttl:
             return hit[1]
-    stocks = [x for x in (_norm(r) for r in _clist(FS_STOCK)) if x]
-    etfs = [x for x in (_norm(r, True) for r in _clist(FS_ETF, max_pages=4)) if x]
+    stocks = [x for x in (_norm(r) for r in _clist(FS_STOCK, deadline=deadline)) if x]
+    etfs = [x for x in (_norm(r, True) for r in _clist(FS_ETF, max_pages=4, deadline=deadline)) if x]
+    _page_timeout(deadline)
     val = {"stocks": stocks, "etfs": etfs}
     with _lock:
         _cache["all"] = (time.time(), val)
@@ -119,13 +136,14 @@ def sectors(ttl=120):
     return out
 
 
-def market_regime(ttl=120):
+def market_regime(ttl=120, *, deadline=None):
     """大盘情绪状态。"""
+    _page_timeout(deadline)
     with _lock:
         hit = _cache.get("regime")
         if hit and time.time() - hit[0] < ttl:
             return hit[1]
-    snap = snapshot_all()["stocks"]
+    snap = snapshot_all(deadline=deadline)["stocks"]
     live = [s for s in snap if s["price"] > 0]
     if not live:
         raise ValueError("大盘快照没有有效行情")
@@ -168,6 +186,7 @@ def market_regime(ttl=120):
             score -= 0.5; why.append("MA20<MA60 中期走弱")
     if not idx:
         why.append("沪深300数据缺失（未计入，结论偏乐观）")
+    _page_timeout(deadline)
     glob = None
     try:
         from . import global_market
@@ -189,6 +208,7 @@ def market_regime(ttl=120):
            "index": idx, "global": glob, "as_of": market.now().strftime("%m-%d %H:%M")}
     if not idx:
         val.update(risk_error="沪深300指数行情缺失", position_cap=0)
+    _page_timeout(deadline)
     with _lock:
         _cache["regime"] = (time.time(), val)
     return val
