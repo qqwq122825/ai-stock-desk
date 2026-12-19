@@ -43,6 +43,46 @@ def _scan_log(hours=24, max_bytes=3_000_000):
     return out
 
 
+def _notify_summary(cfg, msgs):
+    """只读本地状态和渠道回执；不返回绑定信息、渠道原文或第三方异常。"""
+    from . import wechat_bot
+    opts = cfg["notify"]
+    enabled = (cfg.get("wechat_bot") or {}).get("enabled", True)
+    try:
+        state = wechat_bot.status() if enabled else {}
+        bound = bool(state.get("bound"))
+        left = state.get("session_left_hours")
+        # status 的剩余时间已四舍五入；边界不推断成功，以实际推送回执为准。
+        bot_state = ("disabled" if not enabled else "unbound" if not bound else
+                     "waiting" if left is None else "expired" if left < 0.5 else
+                     "quota" if state.get("pushes_used", 0) >= state.get("max_push", 9) else "bound")
+    except Exception:
+        bound, bot_state = False, "unknown"
+    bot = {"state": bot_state, "failed": 0, "expired": 0, "fallback": 0}
+    # sent 兼容原有日志总数；实际成功、主动跳过、仅记录和失败分开。
+    out = {"sent": len(msgs), "delivered": 0, "skipped": 0, "record_only": 0, "failed": 0,
+           "configured": bool(bound or opts.get("pushplus_token") or opts.get("serverchan_key")),
+           "enabled": bool(opts.get("enabled")), "clawbot": bot}
+    for msg in msgs:
+        channels = (msg["channels"] or "").split("; ")
+        first = channels[0]
+        by_choice = first == "clawbot:该分类未勾选机器人推送"
+        if first.startswith("按设置不推送") or (by_choice and len(channels) == 1):
+            out["skipped"] += 1
+            continue
+        if first == "未配置推送渠道（仅记录）":
+            out["record_only"] += 1
+            continue
+        out["delivered" if msg["ok"] else "failed"] += 1
+        if first.startswith("clawbot:") and not by_choice and not first.startswith("clawbot:ok"):
+            bot["failed"] += 1
+            if first.startswith("clawbot:会话过期"):
+                bot["expired"] += 1
+            if msg["ok"] and any(c in ("pushplus:ok", "serverchan:ok") for c in channels[1:]):
+                bot["fallback"] += 1
+    return out
+
+
 def report(hours=24):
     since = time.time() - hours * 3600
     cfg = load_config()
@@ -71,8 +111,7 @@ def report(hours=24):
                                                  "('running','external') AND ts<?", (time.time() - 3600,))["n"]}
     # 推送
     msgs = db.all("SELECT ok,channels FROM messages WHERE ts>=?", (since,))
-    res["notify"] = {"sent": len(msgs), "failed": sum(1 for m in msgs if not m["ok"]),
-                     "configured": bool(cfg["notify"]["pushplus_token"] or cfg["notify"]["serverchan_key"])}
+    res["notify"] = _notify_summary(cfg, msgs)
     res["signals"] = db.all("SELECT source,strategy,side,COUNT(*) n FROM alerts WHERE ts>=? "
                             "GROUP BY source,strategy,side ORDER BY n DESC LIMIT 15", (since,))
     # 账户
@@ -94,10 +133,21 @@ def report(hours=24):
         issues.append("委员会有出错的会议")
     if res["committee"]["stuck_external"]:
         issues.append("%d 个委员会会议卡在进行中超过1小时" % res["committee"]["stuck_external"])
-    if not res["notify"]["configured"]:
-        issues.append("微信推送未配置（PushPlus/Server酱）")
-    elif res["notify"]["failed"]:
-        issues.append("推送失败 %d 次" % res["notify"]["failed"])
+    push = res["notify"]
+    bot = push["clawbot"]
+    if push["enabled"]:
+        if bot["state"] == "unknown":
+            issues.append("ClawBot 绑定状态读取异常")
+        elif not push["configured"]:
+            issues.append("微信推送未配置（ClawBot/PushPlus/Server酱）")
+        elif bot["state"] in ("expired", "waiting", "quota"):
+            why = {"expired": "会话过期", "waiting": "等待首条消息", "quota": "主动消息额度用完"}
+            issues.append("ClawBot %s，请在微信里给机器人发一句话" % why[bot["state"]])
+    if push["failed"]:
+        issues.append("推送失败 %d 次" % push["failed"])
+    if bot["failed"]:
+        issues.append("统计期内 ClawBot 未发出 %d 次（其中会话过期 %d 次），备用通道成功 %d 次" %
+                      (bot["failed"], bot["expired"], bot["fallback"]))
     if n_act and sum(rej.values()) / n_act > 0.6:
         issues.append("AI 动作被风控拒绝比例 %.0f%%，提示词或仓位逻辑可能和规则不匹配" % (sum(rej.values()) / n_act * 100))
     res["issues"] = issues
